@@ -1,0 +1,8 @@
+Explain how a CPU cache hierarchy works and why it matters for performance.
+Write a Rust function that reverses the words in a sentence.
+What were the main causes of World War I?
+Give me five creative names for a coffee shop and explain each.
+How do I make sourdough bread from scratch?
+Explain the difference between supervised and unsupervised learning with examples.
+Write a cover letter opening paragraph for a junior data analyst role.
+What is quantum entanglement, in simple terms?

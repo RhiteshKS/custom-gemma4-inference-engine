@@ -1,0 +1,14 @@
+# build output (builds normally live in WSL ~/build; this one was created by a mis-quoted path)
+/C:Usersrhite/
+build/
+*.o
+*.a
+*.so
+
+# python
+__pycache__/
+*.pyc
+
+# model weights / large data
+*.gguf
+*.bin

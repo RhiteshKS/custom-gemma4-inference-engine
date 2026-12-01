@@ -1,0 +1,30 @@
+Explain how a transformer language model generates text, step by step.
+Write a Python function that merges two sorted lists into one sorted list, with comments.
+What are the main causes of inflation, and how do central banks respond?
+Translate into French: "The weather is beautiful today, let's go for a walk in the park."
+Solve: a train leaves at 3pm going 80 km/h; another leaves at 4pm going 100 km/h on the same track. When does the second catch up?
+Write a short story about a lighthouse keeper who finds a message in a bottle.
+Give me a recipe for a quick vegetarian pasta dinner for two.
+Summarize the plot of Romeo and Juliet in five sentences.
+What is the difference between TCP and UDP? When would you use each?
+Write a SQL query that returns the top 5 customers by total order value in the last 30 days.
+Explain the theory of evolution by natural selection to a 12-year-old.
+Draft a polite email asking my manager for a day off next Friday.
+How does photosynthesis work at the molecular level?
+Write a haiku about autumn leaves.
+List the pros and cons of electric cars compared with petrol cars.
+Explain what a hash table is and how collisions are handled. Include a C++ example.
+What happened during the French Revolution and why did it matter?
+Help me plan a 3-day trip to Tokyo on a moderate budget.
+Prove that the square root of 2 is irrational.
+Write a bash script that finds the 10 largest files in a directory tree.
+¿Cuáles son los beneficios de aprender un segundo idioma?
+Explain gradient descent and why the learning rate matters.
+Describe the water cycle.
+Write a limerick about a cat who loves coffee.
+What is the CAP theorem in distributed systems?
+Give feedback on this sentence: "Me and him goes to the store yesterday for buying milk."
+Explain how vaccines train the immune system.
+Write a JavaScript function that debounces another function.
+What are black holes and how do they form?
+Create a weekly workout plan for a beginner who wants to build strength.
