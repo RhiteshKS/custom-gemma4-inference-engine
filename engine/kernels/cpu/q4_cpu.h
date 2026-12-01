@@ -63,6 +63,17 @@ struct MoeBatchScratch {
 void moe_forward_batched(SpinPool& pool, const float* X, int T, const ExpertJob* jobs, int n_jobs, float* out,
                          MoeBatchScratch& s, bool exact_fp32 = false);
 
+// Several rows (speculative verification, T <= 8 rows of <= 8 experts): row t computes row_experts[t][0..n) in that
+// order; each distinct expert (by key) is read from RAM once for all rows that chose it. out[t] is bitwise identical
+// to moe_forward(row t alone) (same per-pair arithmetic; per row the same summation order).
+struct RowExpert {
+  int key;  // identity of the expert (e.g. layer * 128 + id)
+  ExpertWeights w;
+  float weight;
+};
+void moe_forward_rows(SpinPool& pool, const float* X, int x_stride, int T, const RowExpert* const* row_experts,
+                      const int* n_per_row, float* out, MoeBatchScratch& s);
+
 // Cumulative phase timings of moe_forward (ms), for profiling.
 struct MoeProfile {
   double quant = 0, gate_up = 0, act = 0, down = 0;

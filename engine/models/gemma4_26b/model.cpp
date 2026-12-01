@@ -185,6 +185,19 @@ Model::Model(const ModelOptions& opt)
     }
   }
 
+  // ---- MTP drafter + verification buffers (before the expert cache takes the remaining VRAM) ----
+  if (!opt.drafter.empty()) {
+    g_vram_tag = "speculative decoding: MTP drafter + verify buffers";
+    drafter_ = std::make_unique<Drafter>(opt.drafter, draft_target(), opt.drafter_vocab);
+    vram_account(g_vram_tag, drafter_->bytes());
+    alloc_verify_buffers();
+    drafter_->set_output(dh_vio_ + 4);  // rows 1.. of the verify step's inputs (spec_step)
+    spec_k_ = std::clamp(opt.spec_k, 1, kMaxVerify - 1);
+    spec_max_pos_ = opt.spec_max_pos;
+    std::fprintf(stderr, "speculative decoding: MTP drafter %s (%.0f MB), %d draft%s per round\n", opt.drafter.c_str(),
+                 drafter_->bytes() / 1048576.0, spec_k_, spec_k_ > 1 ? "s" : "");
+  }
+
   // ---- GPU expert cache: fill the remaining VRAM with the most-used experts ----
   init_expert_memory(opt);
   if (const char* a = std::getenv("G4_VRAM_AUDIT"); a && *a == '1') {
@@ -439,35 +452,67 @@ void Model::issue_upload_chunks(size_t max_chunks) {
   }
 }
 
-// Publishes uploads that have landed (all of them if `wait`) and pushes any slot-map change to the device. Runs only
-// between tokens / before a prefill, so the CPU and the GPU see one consistent map for a whole token.
-void Model::adapt_apply(bool wait, bool stage_only) {
+// Adaptive expert cache schedule. Deterministic (results never depend on copy timing): after token t the policy
+// chooses a batch of uploads (key K replaces victim V in V's slot). V stays resident through token t+1 and leaves at
+// t+2; K's copy into the freed slot runs during token t+2 (issued once token t+1's GPU work is done) and K is live from
+// token t+3. So the residency of token u depends only on decisions made after tokens <= u-2: the next token's
+// residency is known one token ahead, which lets a speculative verify step run two tokens with exactly the residency
+// plain decoding gives each of them (Model::verify). (Before 2026-12-01 victims left at t+1 and K was live at t+2; the
+// extra token of lag costs +0.8% CPU experts in tools/sim_expert_cache.py, within noise end to end.)
+//
+// adapt_apply runs before every token u, with c = tokens ended so far: batches chosen after token count <= c-1 enter
+// phase 1 (victims leave the map, copies start), batches with count <= c-2 enter phase 2 (keys go live). `wait` (before
+// a prefill) completes everything. gpu_busy: the previous token may still read the victims (launch-ahead), so the
+// copies wait for adapt_issue_deferred().
+void Model::adapt_apply(bool wait, bool stage_only, bool gpu_busy) {
   if (!adapt_) return;
-  // Deterministic publication (results must not depend on copy timing): a batch started after token t goes live at
-  // the start of token t+2 (its ~0.4 ms copy has long finished; the event wait is free), or at once if `wait`.
-  size_t done = 0;
-  for (; done < inflight_.size(); done++) {
-    UploadBatch& b = inflight_[done];
-    if (!wait && b.token >= adapt_tokens_) break;  // started right after the previous token: one more token
-    if (b.deferred) adapt_issue(b);  // (only with `wait`: deferred copies are issued once their token has finished)
-    if (b.chunks_left > 0) issue_upload_chunks(chunks_.size());  // adaptive_idle: copies still queued (rare)
-    CUDA_CHECK(cudaEventSynchronize(b.ev));
-    for (const auto& u : b.ups) {
-      cache_->assign(u.key, u.slot);
-      adapt_->complete(u);
+  const uint64_t c = adapt_tokens_;
+  constexpr int kChunksPerExpert = 2;
+  const size_t chunk = (kExpertStride / kChunksPerExpert + 4095) / 4096 * 4096;
+  for (UploadBatch& b : inflight_) {
+    if (b.phase == 0 && (wait || b.token + 1 <= c)) {
+      for (const auto& u : b.ups)
+        if (u.evict_key >= 0) cache_->unassign(u.evict_key);
+      b.phase = 1;
+      if (adapt_idle_) {
+        // queue the copies (two chunks per expert, ~0.1 ms each at PCIe speed); step_graph issues one after each
+        // layer's CPU experts, while the host would otherwise spin, so the DMA's RAM reads do not slow CPU experts
+        for (const auto& u : b.ups) {
+          auto* dst = static_cast<uint8_t*>(cache_->slot_ptr(u.slot));
+          const auto* src = host_->get(u.key / kExperts, u.key % kExperts);
+          for (size_t o = 0; o < kExpertStride; o += chunk) {
+            chunks_.push_back({dst + o, src + o, std::min(chunk, kExpertStride - o), b.token});
+            b.chunks_left++;
+          }
+        }
+        if (wait || !gpu_busy) issue_upload_chunks(chunks_.size());
+      } else {
+        b.deferred = true;
+        if (wait || !gpu_busy) adapt_issue(b);
+      }
     }
-    free_events_.push_back(b.ev);
+    if (b.phase == 1 && (wait || b.token + 2 <= c)) {
+      if (b.deferred) adapt_issue(b);
+      if (b.chunks_left > 0) issue_upload_chunks(chunks_.size());
+      CUDA_CHECK(cudaEventSynchronize(b.ev));  // copied during the previous token: normally long done
+      for (const auto& u : b.ups) {
+        cache_->assign(u.key, u.slot);
+        adapt_->complete(u);
+      }
+      free_events_.push_back(b.ev);
+      b.phase = 2;
+    }
   }
-  inflight_.erase(inflight_.begin(), inflight_.begin() + done);
+  inflight_.erase(std::remove_if(inflight_.begin(), inflight_.end(), [](const UploadBatch& b) { return b.phase == 2; }),
+                  inflight_.end());
   if (stage_only)
     cache_->stage_device_map();  // the decode loop graph copies it at the start of the token
   else
     cache_->sync_device_map(s_);
 }
 
-// After a token (its GPU work is complete): evict the policy's victims from the map now (effective next token) and
-// copy the new experts into the freed slots on upload_s_; they go live in adapt_apply once the copy is done.
-void Model::adapt_end_token(bool issue) {
+// After a token: the policy observes it and chooses this token's batch (see adapt_apply for when it takes effect).
+void Model::adapt_end_token() {
   if (!adapt_ || !adapt_on_) return;
   adapt_tokens_++;
   const auto& ups = adapt_->end_token();
@@ -480,30 +525,7 @@ void Model::adapt_end_token(bool issue) {
     b.ev = free_events_.back();
     free_events_.pop_back();
   }
-  if (adapt_idle_) {
-    // queue the copies (two chunks per expert, ~0.1 ms each at PCIe speed); step_graph issues one after each layer's
-    // CPU experts, while the host would otherwise spin, so the DMA's RAM reads do not slow CPU experts
-    constexpr int kChunksPerExpert = 2;
-    const size_t chunk = (kExpertStride / kChunksPerExpert + 4095) / 4096 * 4096;
-    for (const auto& u : ups) {
-      if (u.evict_key >= 0) cache_->unassign(u.evict_key);
-      auto* dst = static_cast<uint8_t*>(cache_->slot_ptr(u.slot));
-      const auto* src = host_->get(u.key / kExperts, u.key % kExperts);
-      for (size_t o = 0; o < kExpertStride; o += chunk) {
-        chunks_.push_back({dst + o, src + o, std::min(chunk, kExpertStride - o), b.token});
-        b.chunks_left++;
-      }
-      b.ups.push_back(u);
-    }
-    inflight_.push_back(std::move(b));
-    return;
-  }
-  for (const auto& u : ups) {
-    if (u.evict_key >= 0) cache_->unassign(u.evict_key);
-    b.ups.push_back(u);
-  }
-  b.deferred = true;
-  if (issue) adapt_issue(b);
+  b.ups.assign(ups.begin(), ups.end());
   inflight_.push_back(std::move(b));
 }
 
@@ -912,12 +934,12 @@ int Model::step_graph(int token, int pos, float* logits_out, int ahead) {
   if (la && prof_on_ && prof_every_ > 0 && (prof_tok_ % prof_every_ == 0) != prof_.marked) la = false;
   if (la) {
     if (prof_on_) prof_.end0 = now_ns();
-    adapt_end_token(false);
+    adapt_end_token();
     if (prof_on_) {
       prof_.end1 = now_ns();
       ahead_apply0_ = now_ns();
     }
-    adapt_apply(false, /*stage_only=*/true);
+    adapt_apply(false, /*stage_only=*/true, /*gpu_busy=*/true);
     if (prof_on_) ahead_apply1_ = now_ns();
     ended_ = true;
   }
@@ -953,6 +975,23 @@ int Model::step_graph(int token, int pos, float* logits_out, int ahead) {
     CUDA_CHECK(cudaMemcpy(logits_out, logits_, sizeof(float) * kVocab, cudaMemcpyDeviceToHost));
   }
   return next;
+}
+
+std::string resolve_drafter(const std::string& arg, const std::string& dir) {
+  if (arg.empty() || arg == "none") return "";
+  if (arg != "auto") return arg;
+  const std::string base = dir + "/drafter_qat";
+  FILE* f = std::fopen((base + ".index").c_str(), "r");
+  if (!f) return "";
+  std::fclose(f);
+  return base;
+}
+
+DraftTarget Model::draft_target() const {
+  constexpr int lg = kLayers - 1, ll = kLayers - 2;  // last global (29) and last local (28) layer
+  static_assert(is_global(lg) && !is_global(ll));
+  return {w_.embed,       kcache_[ll],          vcache_[ll],      kcache_[lg], vcache_[lg], w_.layers[lg].k_norm,
+          inv_freq_local_, inv_freq_global_, att_work_, s_};
 }
 
 void Model::copy_logits(float* host) {
@@ -995,6 +1034,8 @@ int Model::prefill(const int* tokens, int n, int p0) {
   // next token from the last row
   ec::rmsnorm(last_row, w_.out_norm, 1.0f, kEps, h_, kHidden, s_);
   lm_head(h_);
+  spec_h_ = h_;
+  spec_pos_ = p0 + n - 1;
   CUDA_CHECK(cudaMemcpyAsync(&h_io_[3], d_next_, sizeof(int), cudaMemcpyDeviceToHost, s_));
   CUDA_CHECK(cudaStreamSynchronize(s_));
   exit_prefill_phase();  // every prefill kernel and copy has finished (s_ synchronised; the streaming copies and the
@@ -1662,14 +1703,20 @@ int Model::step(int token, int pos, float* logits_out, int ahead) {
     if (prof_on_) prof_.end1 = now_ns();
   }
   if (prof_on_) prof_.uploads = static_cast<int>(adaptive_uploads() - up_before);
+  // the drafter can continue from here unless the next token is already running (its h_ is being overwritten)
+  spec_h_ = h_;
+  spec_pos_ = ahead_pending_ ? -1 : pos;
   return next;
 }
 
 int Model::finish_ahead() {
   if (!ahead_pending_) return -1;
   ended_ = false;
-  const int next = step_graph(ahead_token_, ahead_pos_, nullptr, kAheadNone);
+  const int pos = ahead_pos_;
+  const int next = step_graph(ahead_token_, pos, nullptr, kAheadNone);
   adapt_end_token();
+  spec_h_ = h_;
+  spec_pos_ = pos;
   return next;
 }
 

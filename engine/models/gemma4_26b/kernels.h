@@ -102,6 +102,20 @@ void moe_gpu_cfg(const MoeGpuConfig& c, const uint8_t* pool, size_t stride, cons
                  const float* x, float* act, float* y, cudaStream_t s);
 MoeGpuConfig moe_gpu_default_config();
 
+// moe_gpu for n_rows <= 4 rows (speculative verification): row j's ids at ids + j * ids_stride, its expert input at
+// x + j * x_stride; outputs act [j*8+k][1408], y [j*8+k][2816]. Each resident expert is read once for all rows that
+// chose it; every (row, expert) output is bitwise identical to moe_gpu's for that row alone.
+// Row j uses the slot map at slot_map_layer + min(j, n_maps - 1) * map_stride.
+void moe_gpu_rows(const uint8_t* pool, size_t stride, const int* slot_map_layer, int map_stride, int n_maps,
+                  const int* ids, int ids_stride, int n_rows, const float* x, int x_stride, float* act, float* y,
+                  cudaStream_t s);
+// ffn_combine for n rows (x / m / cpu_moe [n][2816], y_gpu [n*8][2816], ids / weights of row j in the ex_ layout at
+// ex + j * ex_stride + ids_off / w_off); bitwise identical to ffn_combine per row.
+void ffn_combine_rows_ex(float* x, const float* m, const float* w1, const float* cpu_moe, const float* y_gpu,
+                         const float* ex, int ex_stride, int ids_off, int w_off, const int* slot_map_layer,
+                         int map_stride, int n_maps, const float* w2, const float* w_post, const float* layer_scale,
+                         int n, cudaStream_t s);
+
 // Decode: moe = cpu_moe + sum over resident k of w[k] * y[k];
 // x = (x + rms(rms(m)*w1 + rms(moe)*w2) * w_post) * (*layer_scale)
 void ffn_combine(float* x, const float* m, const float* w1, const float* cpu_moe, const float* y_gpu,

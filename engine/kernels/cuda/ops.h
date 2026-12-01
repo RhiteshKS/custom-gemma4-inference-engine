@@ -38,6 +38,17 @@ LmHeadProgScratch lm_head_prog_scratch(void* mem, int rows);
 void lm_head_greedy_prog(const Q6Planes& W, int rows, int K, const float* x, float cap, const LmHeadProgScratch& sc,
                          unsigned long long* key, int* out, cudaStream_t s);
 
+// The progressive head for n <= kLmMaxRows rows x[n][K] (speculative verification): the 4-bit pass reads the
+// weights once for all rows; row i uses scratch sc[i] and key keys[i] and writes its argmax to out[i] (the same token
+// as lm_head_greedy_prog on that row alone).
+constexpr int kLmMaxRows = 4;
+struct LmProgRowScratch {
+  float* ub[kLmMaxRows];
+  unsigned* lo_key[kLmMaxRows];
+};
+void lm_head_greedy_prog_rows(const Q6Planes& W, int rows, int K, const float* x, int n, float cap,
+                              const LmHeadProgScratch* sc, unsigned long long* keys, int* out, cudaStream_t s);
+
 // y[r] = sum_k W[r,k] x[k]
 void gemv_q4s(const uint8_t* W, int rows, int K, const float* x, float* y, cudaStream_t s);
 void gemv_f32(const float* W, int rows, int K, const float* x, float* y, cudaStream_t s);

@@ -2642,6 +2642,222 @@ void moe_gpu(const uint8_t* pool, size_t stride, const int* slot_map_layer, cons
   CUDA_CHECK_LAST();
 }
 
+// ---------------------------------------------------------------- GPU experts for several rows (verification)
+// Block (x, y = j * 8 + k) serves pair (row j, slot k). Only the "leader" pair of an expert (its first occurrence in
+// row-major pair order) runs; it loads the expert's weights once and computes every later row that chose the same
+// expert (rows choose distinct experts, so followers are in later rows). Per (row, expert) the arithmetic is exactly
+// moe_gate_up_cfg_kernel's / moe_down_cfg_kernel's: outputs equal moe_gpu's for each row on its own.
+constexpr int kMoeMultiMax = 4;  // rows per verification step
+struct MoePairs {
+  int n;                      // pairs served (leader + followers)
+  int pair[kMoeMultiMax];     // j * 8 + k of each
+};
+
+// ids of row j at ids + j * ids_stride (the ex_ layout)
+__device__ __forceinline__ int moe_id(const int* __restrict__ ids, int ids_stride, int pair) {
+  return ids[(pair / kTopK) * ids_stride + pair % kTopK];
+}
+// Plan of one multi-row step (computed once per layer by moe_rows_plan_kernel): [0] = number of distinct resident
+// experts, then per expert {slot, n, pair[0..3]} in first-occurrence order (row-major pairs). Static device memory, so
+// the decode graphs need no allocation.
+constexpr int kMoePlanEntry = 2 + kMoeMultiMax;
+__device__ int g_moe_plan[1 + kMoeMultiMax * kTopK * kMoePlanEntry];
+
+// Row j's slot map: slot_map + min(j, n_maps - 1) * map_stride (rows can see different residency, Model::verify).
+// Pairs share an entry when they have the same expert in the same slot.
+__device__ __forceinline__ int moe_slot_of(const int* __restrict__ slot_map, int map_stride, int n_maps,
+                                           const int* __restrict__ ids, int ids_stride, int pair) {
+  return slot_map[min(pair / kTopK, n_maps - 1) * map_stride + moe_id(ids, ids_stride, pair)];
+}
+__global__ void moe_rows_plan_kernel(const int* __restrict__ slot_map, int map_stride, int n_maps,
+                                     const int* __restrict__ ids, int ids_stride, int n_rows) {
+  // one warp: every lane loads one pair's expert and slot (all loads in flight), thread 0 groups them from shared memory
+  __shared__ int se[kMoeMultiMax * kTopK], ss[kMoeMultiMax * kTopK];
+  const int np = n_rows * kTopK;
+  for (int p = threadIdx.x; p < np; p += blockDim.x) {
+    se[p] = moe_id(ids, ids_stride, p);
+    ss[p] = moe_slot_of(slot_map, map_stride, n_maps, ids, ids_stride, p);
+  }
+  __syncthreads();
+  if (threadIdx.x != 0) return;
+  int cnt = 0;
+  for (int self = 0; self < np; self++) {
+    const int e = se[self], slot = ss[self];
+    if (slot < 0) continue;
+    bool first = true;
+    for (int i = 0; i < self && first; i++) first = !(se[i] == e && ss[i] == slot);
+    if (!first) continue;
+    int* en = g_moe_plan + 1 + cnt * kMoePlanEntry;
+    en[0] = slot;
+    int n = 1;
+    en[2] = self;
+    for (int q = (self / kTopK + 1) * kTopK; q < np; q++)
+      if (se[q] == e && ss[q] == slot) en[2 + n++] = q;
+    en[1] = n;
+    cnt++;
+  }
+  g_moe_plan[0] = cnt;
+}
+
+__device__ __forceinline__ bool moe_plan_entry(int y, int& slot, MoePairs& p) {
+  if (y >= g_moe_plan[0]) return false;
+  const int* en = g_moe_plan + 1 + y * kMoePlanEntry;
+  slot = en[0];
+  p.n = en[1];
+#pragma unroll
+  for (int i = 0; i < kMoeMultiMax; i++) p.pair[i] = en[2 + i];
+  return true;
+}
+
+template <int WARPS, int R, int NI>
+__device__ __forceinline__ void moe_gu_rows(const uint8_t* base, const float* xs, int xs_stride, const MoePairs& p,
+                                            float* __restrict__ act) {
+  constexpr int nb = kHidden / 32, rows = 2 * kExpertFF;
+  const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R;
+  if (row0 >= rows) return;
+  const uint8_t* q[R];
+  const __half* d[R];
+#pragma unroll
+  for (int i = 0; i < R; i++) {
+    const int r = min(row0 + i, rows - 1);
+    q[i] = base + kGuQs + static_cast<size_t>(r) * nb * 16;
+    d[i] = reinterpret_cast<const __half*>(base + kGuD) + static_cast<size_t>(r) * nb;
+  }
+  float o[NI][R];
+  engine::cuda::q4s_rows_dot_multi<R, NI>(q, d, nb, xs, xs_stride, o);
+  if ((threadIdx.x & 31) == 0)
+#pragma unroll
+    for (int n = 0; n < NI; n++)
+#pragma unroll
+      for (int i = 0; i < R; i++)
+        if (row0 + i < rows) act[static_cast<size_t>(p.pair[n]) * 2 * kExpertFF + row0 + i] = o[n][i];
+}
+
+template <int WARPS, int R>
+__global__ void __launch_bounds__(WARPS * 32, 1024 / (WARPS * 32)) moe_gate_up_multi_kernel(const uint8_t* __restrict__ pool,
+                                                                        size_t stride, const int* __restrict__ slot_map,
+                                                                        const int* __restrict__ ids, int ids_stride,
+                                                                        int n_rows, const float* __restrict__ x,
+                                                                        int x_stride, float* __restrict__ act) {
+  (void)slot_map;
+  (void)ids;
+  (void)ids_stride;
+  (void)n_rows;
+  int slot;
+  MoePairs p;
+  if (!moe_plan_entry(blockIdx.y, slot, p)) return;
+  constexpr int nb = kHidden / 32, xs_stride = nb * 33;
+  extern __shared__ float xs[];
+  for (int n = 0; n < p.n; n++) {
+    const float* xr = x + static_cast<size_t>(p.pair[n] / kTopK) * x_stride;
+    for (int i = threadIdx.x; i < kHidden; i += blockDim.x) xs[n * xs_stride + (i >> 5) * 33 + (i & 31)] = xr[i];
+  }
+  __syncthreads();
+  const uint8_t* base = pool + static_cast<size_t>(slot) * stride;
+  switch (p.n) {
+    case 1: moe_gu_rows<WARPS, R, 1>(base, xs, xs_stride, p, act); break;
+    case 2: moe_gu_rows<WARPS, R, 2>(base, xs, xs_stride, p, act); break;
+    case 3: moe_gu_rows<WARPS, R, 3>(base, xs, xs_stride, p, act); break;
+    default: moe_gu_rows<WARPS, R, 4>(base, xs, xs_stride, p, act); break;
+  }
+}
+
+template <int WARPS, int R, int NI>
+__device__ __forceinline__ void moe_dn_rows(const uint8_t* base, const float* as, int as_stride, const MoePairs& p,
+                                            float* __restrict__ y) {
+  constexpr int nb = kExpertFF / 32;
+  const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R;
+  if (row0 >= kHidden) return;
+  const uint8_t* q[R];
+  const __half* d[R];
+#pragma unroll
+  for (int i = 0; i < R; i++) {
+    const int r = min(row0 + i, kHidden - 1);
+    q[i] = base + kDnQs + static_cast<size_t>(r) * nb * 16;
+    d[i] = reinterpret_cast<const __half*>(base + kDnD) + static_cast<size_t>(r) * nb;
+  }
+  float o[NI][R];
+  engine::cuda::q4s_rows_dot_multi<R, NI>(q, d, nb, as, as_stride, o);
+  if ((threadIdx.x & 31) == 0)
+#pragma unroll
+    for (int n = 0; n < NI; n++)
+#pragma unroll
+      for (int i = 0; i < R; i++)
+        if (row0 + i < kHidden) y[static_cast<size_t>(p.pair[n]) * kHidden + row0 + i] = o[n][i];
+}
+
+template <int WARPS, int R>
+__global__ void __launch_bounds__(WARPS * 32, 1024 / (WARPS * 32)) moe_down_multi_kernel(const uint8_t* __restrict__ pool, size_t stride,
+                                                                     const int* __restrict__ slot_map,
+                                                                     const int* __restrict__ ids, int ids_stride,
+                                                                     int n_rows, const float* __restrict__ act,
+                                                                     float* __restrict__ y) {
+  (void)slot_map;
+  (void)ids;
+  (void)ids_stride;
+  (void)n_rows;
+  int slot;
+  MoePairs p;
+  if (!moe_plan_entry(blockIdx.y, slot, p)) return;
+  constexpr int nb = kExpertFF / 32, as_stride = nb * 33;
+  __shared__ float as[kMoeMultiMax * as_stride];
+  for (int n = 0; n < p.n; n++) {
+    const float* g = act + static_cast<size_t>(p.pair[n]) * 2 * kExpertFF;
+    for (int i = threadIdx.x; i < kExpertFF; i += blockDim.x)
+      as[n * as_stride + (i >> 5) * 33 + (i & 31)] = engine::cuda::gelu_tanh(g[i]) * g[kExpertFF + i];
+  }
+  __syncthreads();
+  const uint8_t* base = pool + static_cast<size_t>(slot) * stride;
+  switch (p.n) {
+    case 1: moe_dn_rows<WARPS, R, 1>(base, as, as_stride, p, y); break;
+    case 2: moe_dn_rows<WARPS, R, 2>(base, as, as_stride, p, y); break;
+    case 3: moe_dn_rows<WARPS, R, 3>(base, as, as_stride, p, y); break;
+    default: moe_dn_rows<WARPS, R, 4>(base, as, as_stride, p, y); break;
+  }
+}
+
+template <int W1, int R1, int W2, int R2>
+static void moe_rows_launch(const uint8_t* pool, size_t stride, const int* slot_map_layer, int map_stride, int n_maps,
+                            const int* ids, int ids_stride, int n_rows, const float* x, int x_stride, float* act,
+                            float* y, cudaStream_t s) {
+  const size_t smem1 = sizeof(float) * n_rows * (kHidden / 32) * 33;
+  static bool attr = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(moe_gate_up_multi_kernel<W1, R1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(sizeof(float) * kMoeMultiMax * (kHidden / 32) * 33)));
+    return true;
+  }();
+  (void)attr;
+  dim3 g1((2 * kExpertFF + W1 * R1 - 1) / (W1 * R1), n_rows * kTopK);
+  dim3 g2((kHidden + W2 * R2 - 1) / (W2 * R2), n_rows * kTopK);
+  moe_rows_plan_kernel<<<1, 32, 0, s>>>(slot_map_layer, map_stride, n_maps, ids, ids_stride, n_rows);
+  CUDA_CHECK_LAST();
+  moe_gate_up_multi_kernel<W1, R1><<<g1, W1 * 32, smem1, s>>>(pool, stride, slot_map_layer, ids, ids_stride, n_rows,
+                                                              x, x_stride, act);
+  CUDA_CHECK_LAST();
+  moe_down_multi_kernel<W2, R2><<<g2, W2 * 32, 0, s>>>(pool, stride, slot_map_layer, ids, ids_stride, n_rows, act, y);
+  CUDA_CHECK_LAST();
+}
+
+// G4_MOE_MULTI=W1,R1,W2,R2 (tuning): gate/up and down launch shapes, each in {8, 16} warps x {2, 4} rows
+void moe_gpu_rows(const uint8_t* pool, size_t stride, const int* slot_map_layer, int map_stride, int n_maps,
+                  const int* ids, int ids_stride, int n_rows, const float* x, int x_stride, float* act, float* y,
+                  cudaStream_t s) {
+  if (!pool || n_rows <= 0) return;
+  ENGINE_CHECK(n_rows <= kMoeMultiMax, "moe_gpu_rows: %d rows (max %d)", n_rows, kMoeMultiMax);
+  static int c[4] = {16, 4, 8, 4};
+  static bool init = [] {
+    if (const char* e = std::getenv("G4_MOE_MULTI")) std::sscanf(e, "%d,%d,%d,%d", &c[0], &c[1], &c[2], &c[3]);
+    return true;
+  }();
+  (void)init;
+#define G4_MOE_R(A, B, C, D)                                                                                       if (c[0] == A && c[1] == B && c[2] == C && c[3] == D)                                                             return moe_rows_launch<A, B, C, D>(pool, stride, slot_map_layer, map_stride, n_maps, ids, ids_stride, n_rows, x, \
+                                       x_stride, act, y, s);
+  G4_MOE_R(16, 4, 8, 4) G4_MOE_R(16, 2, 8, 4) G4_MOE_R(8, 4, 8, 4) G4_MOE_R(8, 2, 8, 4)
+  G4_MOE_R(16, 4, 8, 2) G4_MOE_R(16, 4, 16, 4) G4_MOE_R(8, 4, 8, 2) G4_MOE_R(8, 2, 8, 2) G4_MOE_R(16, 2, 16, 2)
+#undef G4_MOE_R
+  ENGINE_CHECK(false, "G4_MOE_MULTI: unsupported shape");
+}
+
 // ---------------------------------------------------------------- end-of-layer combine
 __global__ void ffn_combine_kernel(float* __restrict__ x, const float* __restrict__ m, const float* __restrict__ w1,
                                    const float* __restrict__ cpu_moe, const float* __restrict__ y_gpu,
@@ -2682,6 +2898,60 @@ void ffn_combine(float* x, const float* m, const float* w1, const float* cpu_moe
                  const float* layer_scale, cudaStream_t s) {
   ffn_combine_kernel<<<1, 1024, 0, s>>>(x, m, w1, cpu_moe, y_gpu, ids, weights, slot_map_layer, w2, w_post,
                                         layer_scale);
+  CUDA_CHECK_LAST();
+}
+
+// n rows, one block each: row j uses x / m / cpu_moe at j * kHidden, y_gpu at j * 8 * kHidden, ids / weights at
+// ex + j * ex_stride (the ex_ layout); same arithmetic as ffn_combine per row.
+__global__ void ffn_combine_rows_ex_kernel(float* x, const float* m, const float* w1, const float* cpu_moe,
+                                           const float* y_gpu, const float* ex, int ex_stride, int ids_off, int w_off,
+                                           const int* slot_map, int map_stride, int n_maps, const float* w2,
+                                           const float* w_post, const float* layer_scale) {
+  const int j = blockIdx.x;
+  slot_map += min(j, n_maps - 1) * map_stride;
+  const float* exj = ex + static_cast<size_t>(j) * ex_stride;
+  // the single-row kernel's body, on row j's pointers (launch with one block per row: identical per-row arithmetic)
+  float* xr = x + static_cast<size_t>(j) * kHidden;
+  const float* mr = m + static_cast<size_t>(j) * kHidden;
+  const float* cr = cpu_moe + static_cast<size_t>(j) * kHidden;
+  const float* yr = y_gpu + static_cast<size_t>(j) * kTopK * kHidden;
+  const int* ids = reinterpret_cast<const int*>(exj + ids_off);
+  const float* wts = exj + w_off;
+  __shared__ float red[32];
+  __shared__ float tmp[kHidden];
+  __shared__ float moe[kHidden];
+  __shared__ float gw[kTopK];
+  if (threadIdx.x < kTopK) gw[threadIdx.x] = slot_map[ids[threadIdx.x]] >= 0 ? wts[threadIdx.x] : 0.0f;
+  __syncthreads();
+  float s1 = 0.0f, s2 = 0.0f;
+  for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+    float v = cr[i];
+#pragma unroll
+    for (int k = 0; k < kTopK; k++)
+      if (gw[k] != 0.0f) v += gw[k] * yr[k * kHidden + i];
+    moe[i] = v;
+    s1 += mr[i] * mr[i];
+    s2 += v * v;
+  }
+  float r1 = rsqrtf(block_sum(s1, red) / kHidden + kEps);
+  float r2 = rsqrtf(block_sum(s2, red) / kHidden + kEps);
+  float s3 = 0.0f;
+  for (int i = threadIdx.x; i < kHidden; i += blockDim.x) {
+    float v = mr[i] * r1 * w1[i] + moe[i] * r2 * w2[i];
+    tmp[i] = v;
+    s3 += v * v;
+  }
+  float r3 = rsqrtf(block_sum(s3, red) / kHidden + kEps);
+  float ls = *layer_scale;
+  for (int i = threadIdx.x; i < kHidden; i += blockDim.x) xr[i] = (xr[i] + tmp[i] * r3 * w_post[i]) * ls;
+}
+
+void ffn_combine_rows_ex(float* x, const float* m, const float* w1, const float* cpu_moe, const float* y_gpu,
+                         const float* ex, int ex_stride, int ids_off, int w_off, const int* slot_map_layer,
+                         int map_stride, int n_maps, const float* w2, const float* w_post, const float* layer_scale,
+                         int n, cudaStream_t s) {
+  ffn_combine_rows_ex_kernel<<<n, 1024, 0, s>>>(x, m, w1, cpu_moe, y_gpu, ex, ex_stride, ids_off, w_off,
+                                                slot_map_layer, map_stride, n_maps, w2, w_post, layer_scale);
   CUDA_CHECK_LAST();
 }
 

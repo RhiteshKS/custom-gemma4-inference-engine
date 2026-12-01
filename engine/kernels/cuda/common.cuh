@@ -118,6 +118,52 @@ __device__ __forceinline__ void q4s_rows_dot(const uint8_t* const (&q)[R], const
   for (int r = 0; r < R; r++) out[r] = warp_sum(acc[r]);
 }
 
+// R rows x NI input vectors (input i at xs + i * xs_stride, padded layout): each row's 16-byte blocks are loaded
+// once for all inputs; per (row, input) the arithmetic is exactly q4s_row_dot's, so results are bitwise identical.
+template <int R, int NI>
+__device__ __forceinline__ void q4s_rows_dot_multi(const uint8_t* const (&q)[R], const __half* const (&d)[R], int nb,
+                                                   const float* __restrict__ xs, int xs_stride, float (&out)[NI][R]) {
+  const int lane = threadIdx.x & 31;
+  float acc[NI][R];
+#pragma unroll
+  for (int i = 0; i < NI; i++)
+#pragma unroll
+    for (int r = 0; r < R; r++) acc[i][r] = 0.0f;
+  for (int b = lane; b < nb; b += 32) {
+    uint4 v[R];
+    float s[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      v[r] = ld_stream_16(q[r] + b * 16);
+      s[r] = __half2float(d[r][b]);
+    }
+#pragma unroll
+    for (int i = 0; i < NI; i++) {
+      const float* xb = xs + i * xs_stride + b * 33;
+#pragma unroll
+      for (int r = 0; r < R; r++) {
+        uint32_t w[4] = {v[r].x, v[r].y, v[r].z, v[r].w};
+        float part = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+#pragma unroll
+          for (int j = 0; j < 4; j++) {
+            uint32_t byte = (w[k] >> (8 * j)) & 0xFFu;
+            int e = 4 * k + j;
+            part += static_cast<float>(static_cast<int>(byte & 0xF) - 8) * xb[e];
+            part += static_cast<float>(static_cast<int>(byte >> 4) - 8) * xb[e + 16];
+          }
+        }
+        acc[i][r] += s[r] * part;
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < NI; i++)
+#pragma unroll
+    for (int r = 0; r < R; r++) out[i][r] = warp_sum(acc[i][r]);
+}
+
 // Value of element i (0..255) of a Q6_K block.
 __device__ __forceinline__ float q6k_value(const uint8_t* blk, int i) {
   const uint8_t* ql = blk;

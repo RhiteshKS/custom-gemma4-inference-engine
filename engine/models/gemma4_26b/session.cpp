@@ -97,6 +97,10 @@ GenStats Session::generate(const std::vector<int>& prompt, const GenParams& p,
   std::string pending;
   int pos = static_cast<int>(prompt.size());
   st.finish_reason = "length";
+  // speculative decoding (greedy + drafter): a round yields 1..k+1 tokens; all but the last are already fed
+  const bool spec = p.temperature <= 0 && m_.spec_ready() && p.spec;
+  int ready[Model::kMaxVerify];
+  int n_ready = 0, i_ready = 0;
   while (st.gen_tokens < p.max_new) {
     if (next == kEndOfTurn || next == kEos) {
       st.finish_reason = "stop";
@@ -109,6 +113,21 @@ GenStats Session::generate(const std::vector<int>& prompt, const GenParams& p,
       break;
     }
     if (pos + 1 >= max_ctx || st.gen_tokens >= p.max_new) break;
+    if (i_ready < n_ready) {  // `next` was fed by the last speculative round
+      cached_.push_back(next);
+      pos++;
+      next = ready[i_ready++];
+      continue;
+    }
+    if (spec && m_.spec_useful(pos)) {
+      const int fed = next;
+      n_ready = m_.spec_step(fed, pos, ready, std::min(Model::kMaxVerify, p.max_new - st.gen_tokens));
+      cached_.push_back(fed);
+      pos++;
+      next = ready[0];
+      i_ready = 1;
+      continue;
+    }
     int fed = next;
     // greedy: the next token's graph is launched ahead whenever the next iteration will feed it (unless it stops)
     const bool more = p.temperature <= 0 && pos + 2 < max_ctx && st.gen_tokens + 1 < p.max_new;

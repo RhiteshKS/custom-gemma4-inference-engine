@@ -21,6 +21,7 @@ struct GenParams {
   int top_k = 64;
   float top_p = 0.95f;
   uint64_t seed = 0;
+  bool spec = true;  // greedy: speculative decoding when the model has a drafter (same output, faster)
 };
 
 struct GenStats {

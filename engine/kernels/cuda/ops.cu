@@ -386,6 +386,172 @@ void lm_head_greedy_prog(const Q6Planes& W, int rows, int K, const float* x, flo
   CUDA_CHECK_LAST();
 }
 
+// ---- several rows (speculative verification): pass 1 reads the weights once for NI inputs, with each input's bound
+// computed exactly as in lm_prog_coarse_kernel; passes 2-4 run per row on its own scratch. The certified argmax (and
+// its tie-break) is that of the single-row head for every row.
+// Shared memory: one staging scratch xs [K] reused by every row, then per row sumx | absx | sxs [ng each] and the
+// int8 x2 words qxh | qxl [ng uint4 each] (only these are read by the row loop): ~7.7 KB per row at K = 2816.
+__host__ __device__ constexpr int lm_multi_row_floats(int K) {
+  return (3 * (K / 16) + 3) / 4 * 4 + 8 * (K / 16);
+}
+__host__ __device__ constexpr int lm_multi_base_floats(int K) { return (K + 3) / 4 * 4; }
+
+template <int NI, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) lm_prog_coarse_multi_kernel(Q6Planes W, int rows, int K,
+                                                                          const float* __restrict__ x, float cap,
+                                                                          LmProgRowScratch sc) {
+  extern __shared__ float sm[];
+  const int ng = K / 16, per = lm_multi_row_floats(K), base = lm_multi_base_floats(K);
+  float* xs = sm;
+  for (int n = 0; n < NI; n++) {
+    float* r = sm + base + n * per;
+    float *sumx = r, *absx = r + ng, *sxs = r + 2 * ng;
+    uint4* qxh = reinterpret_cast<uint4*>(r + (3 * ng + 3) / 4 * 4);
+    uint4* qxl = qxh + ng;
+    q6_stage_x(x + static_cast<size_t>(n) * K, K, xs, sumx, absx);
+    for (int g = threadIdx.x; g < ng; g += blockDim.x) {
+      float m = 0.0f;
+      for (int e = 0; e < 16; e++) m = fmaxf(m, fabsf(xs[g * 16 + e]));
+      const float sx = m > 0.0f ? m / 127.0f : 1.0f;
+      sxs[g] = sx;
+      uint32_t hw[4] = {0, 0, 0, 0}, lw[4] = {0, 0, 0, 0};
+      for (int e = 0; e < 16; e++) {
+        const float y = xs[g * 16 + e] / sx, hf = rintf(y);
+        const int h = max(-127, min(127, static_cast<int>(hf)));
+        const int l = max(-127, min(127, static_cast<int>(rintf((y - hf) * 254.0f))));
+        const int wi = (e >= 8 ? 2 : 0) + (e & 1), byte = (e & 7) >> 1;
+        hw[wi] |= (static_cast<uint32_t>(h) & 0xFFu) << (8 * byte);
+        lw[wi] |= (static_cast<uint32_t>(l) & 0xFFu) << (8 * byte);
+      }
+      qxh[g] = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+      qxl[g] = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+    }
+    __syncthreads();  // xs is reused by the next row
+  }
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  float best[NI];
+#pragma unroll
+  for (int n = 0; n < NI; n++) best[n] = -INFINITY;
+  for (int row = blockIdx.x * WARPS + warp; row < rows; row += gridDim.x * WARPS) {
+    const uint8_t* nr = W.ql + static_cast<size_t>(row) * (K / 2);
+    const int8_t* scr = W.sc + static_cast<size_t>(row) * ng;
+    const __half* dr = reinterpret_cast<const __half*>(W.d) + static_cast<size_t>(row) * (K / 256);
+    float a[NI], sa[NI], sq[NI];
+#pragma unroll
+    for (int n = 0; n < NI; n++) a[n] = sa[n] = sq[n] = 0.0f;
+    for (int g = lane; g < ng; g += 32) {
+      const uint2 nw = ld_nc_u32x2(nr + g * 8);
+      const float s = __half2float(dr[g >> 4]) * static_cast<float>(scr[g]);
+      const int e0 = static_cast<int>(nw.x & 0x0F0F0F0Fu), o0 = static_cast<int>((nw.x >> 4) & 0x0F0F0F0Fu);
+      const int e1 = static_cast<int>(nw.y & 0x0F0F0F0Fu), o1 = static_cast<int>((nw.y >> 4) & 0x0F0F0F0Fu);
+      const float as = fabsf(s);
+#pragma unroll
+      for (int n = 0; n < NI; n++) {
+        const float* r = sm + base + n * per;
+        const uint4* qxh = reinterpret_cast<const uint4*>(r + (3 * ng + 3) / 4 * 4);
+        const uint4 H = qxh[g], L = qxh[ng + g];
+        int ih = __dp4a(e0, static_cast<int>(H.x), 0);
+        ih = __dp4a(o0, static_cast<int>(H.y), ih);
+        ih = __dp4a(e1, static_cast<int>(H.z), ih);
+        ih = __dp4a(o1, static_cast<int>(H.w), ih);
+        int il = __dp4a(e0, static_cast<int>(L.x), 0);
+        il = __dp4a(o0, static_cast<int>(L.y), il);
+        il = __dp4a(e1, static_cast<int>(L.z), il);
+        il = __dp4a(o1, static_cast<int>(L.w), il);
+        const float sx = r[2 * ng + g];
+        const float nx = sx * (static_cast<float>(ih) + static_cast<float>(il) * (1.0f / 254.0f));
+        a[n] += s * (4.0f * nx + (1.5f - 32.0f) * r[g]);
+        sa[n] += as * r[ng + g];
+        sq[n] += as * sx;
+      }
+    }
+#pragma unroll
+    for (int n = 0; n < NI; n++) {
+      const float an = warp_sum(a[n]), san = warp_sum(sa[n]), sqn = warp_sum(sq[n]);
+      if (lane == 0) {
+        const float b = san * kQ6BoundScale + sqn * kQ6QuantBound;
+        const float fu = tanhf((an + b) / cap) * cap, fl = tanhf((an - b) / cap) * cap;
+        sc.ub[n][row] = fu;
+        best[n] = fmaxf(best[n], fl);
+      }
+    }
+  }
+  __shared__ float bb[NI][WARPS];
+#pragma unroll
+  for (int n = 0; n < NI; n++)
+    if (lane == 0) bb[n][warp] = best[n];
+  __syncthreads();
+  if (threadIdx.x < NI) {
+    const int n = threadIdx.x;
+    float m = bb[n][0];
+    for (int w = 1; w < WARPS; w++) m = fmaxf(m, bb[n][w]);
+    atomicMax(sc.lo_key[n], ordered_bits(m));
+  }
+}
+
+template <int NI, int WARPS>
+static void launch_lm_coarse_multi(int grid, size_t smem, const Q6Planes& W, int rows, int K, const float* x,
+                                   float cap, const LmProgRowScratch& rs, cudaStream_t s) {
+  static bool attr = [] {
+    CUDA_CHECK(cudaFuncSetAttribute(lm_prog_coarse_multi_kernel<NI, WARPS>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, 96 << 10));
+    return true;
+  }();
+  (void)attr;
+  lm_prog_coarse_multi_kernel<NI, WARPS><<<grid, WARPS * 32, smem, s>>>(W, rows, K, x, cap, rs);
+}
+
+// G4_LMH_MULTI=warps,blocks_per_sm (tuning; default 16,4)
+static void lm_multi_config(int& warps, int& bps) {
+  static int w = 16, b = 4;
+  static bool init = [] {
+    if (const char* e = std::getenv("G4_LMH_MULTI")) std::sscanf(e, "%d,%d", &w, &b);
+    return true;
+  }();
+  (void)init;
+  warps = w;
+  bps = b;
+}
+
+void lm_head_greedy_prog_rows(const Q6Planes& W, int rows, int K, const float* x, int n, float cap,
+                              const LmHeadProgScratch* sc, unsigned long long* keys, int* out, cudaStream_t s) {
+  ENGINE_CHECK(W.split, "lm_head_greedy_prog_rows needs the split q6 layout (repack_q6_ql)");
+  ENGINE_CHECK(n >= 1 && n <= kLmMaxRows, "lm_head_greedy_prog_rows: %d rows", n);
+  static int sms = 0;
+  if (!sms) CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+  const int ng = K / 16;
+  LmProgRowScratch rs{};
+  for (int i = 0; i < n; i++) {
+    rs.ub[i] = sc[i].ub;
+    rs.lo_key[i] = sc[i].lo_key;
+  }
+  int warps, bps;
+  lm_multi_config(warps, bps);
+  const size_t smem = sizeof(float) * (lm_multi_base_floats(K) + static_cast<size_t>(n) * lm_multi_row_floats(K));
+  const int grid = sms * bps;
+#define G4_LMH_W(WW)                                                                     \
+  if (warps == WW) {                                                                     \
+    switch (n) {                                                                         \
+      case 1: launch_lm_coarse_multi<1, WW>(grid, smem, W, rows, K, x, cap, rs, s); break; \
+      case 2: launch_lm_coarse_multi<2, WW>(grid, smem, W, rows, K, x, cap, rs, s); break; \
+      case 3: launch_lm_coarse_multi<3, WW>(grid, smem, W, rows, K, x, cap, rs, s); break; \
+      default: launch_lm_coarse_multi<4, WW>(grid, smem, W, rows, K, x, cap, rs, s); break; \
+    }                                                                                    \
+  }
+  G4_LMH_W(8) else G4_LMH_W(16) else G4_LMH_W(32) else ENGINE_CHECK(false, "G4_LMH_MULTI: warps 8/16/32");
+#undef G4_LMH_W
+  CUDA_CHECK_LAST();
+  for (int i = 0; i < n; i++) {
+    lm_prog_compact_kernel<<<(rows + 255) / 256, 256, 0, s>>>(sc[i].ub, rows, sc[i].lo_key, sc[i].cand, sc[i].count);
+    CUDA_CHECK_LAST();
+    lm_prog_exact_kernel<<<sms * 2, kQ6Warps * 32, sizeof(float) * (K + ng), s>>>(
+        W, K, x + static_cast<size_t>(i) * K, cap, sc[i].cand, sc[i].count, keys + i);
+    CUDA_CHECK_LAST();
+    lm_prog_finalize_kernel<<<1, 1, 0, s>>>(keys + i, out + i, sc[i].lo_key, sc[i].count, sc[i].last_count);
+    CUDA_CHECK_LAST();
+  }
+}
+
 // ---------------------------------------------------------------- f32 GEMV (router)
 __global__ void gemv_f32_kernel(const float* __restrict__ W, int rows, int K, const float* __restrict__ x,
                                 float* __restrict__ y) {

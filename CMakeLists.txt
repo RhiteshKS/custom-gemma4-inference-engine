@@ -46,6 +46,9 @@ add_library(gemma4_26b STATIC
   engine/models/gemma4_26b/fused.cu
   engine/models/gemma4_26b/weights.cpp
   engine/models/gemma4_26b/model.cpp
+  engine/models/gemma4_26b/drafter.cpp
+  engine/models/gemma4_26b/drafter.cu
+  engine/models/gemma4_26b/verify.cpp
   engine/models/gemma4_26b/tokenizer.cpp)
 target_compile_options(gemma4_26b PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${HOST_ARCH_FLAGS}>)
 target_link_libraries(gemma4_26b PUBLIC engine_kernels)
@@ -77,6 +80,10 @@ target_compile_options(trace_routing PRIVATE ${HOST_ARCH_FLAGS})
 target_link_libraries(trace_routing PRIVATE gemma4_26b)
 add_executable(attn_check tools/attn_check/attn_check.cpp)
 target_link_libraries(attn_check PRIVATE gemma4_26b)
+add_executable(spec_accept tools/spec_accept/spec_accept.cpp)
+target_link_libraries(spec_accept PRIVATE gemma4_26b)
+add_executable(spec_decode tools/spec_decode/spec_decode.cpp)
+target_link_libraries(spec_decode PRIVATE gemma4_26b)
 add_executable(profile_decode tools/profile_decode/profile_decode.cpp)
 target_compile_options(profile_decode PRIVATE ${HOST_ARCH_FLAGS})
 target_link_libraries(profile_decode PRIVATE gemma4_26b)
@@ -86,6 +93,8 @@ add_executable(test_gemm tests/test_gemm.cu)
 target_link_libraries(test_gemm PRIVATE engine_kernels)
 add_executable(test_attention tests/test_attention.cu)
 target_link_libraries(test_attention PRIVATE gemma4_26b)
+add_executable(tune_multi tools/bench_kernels/tune_multi.cu)
+target_link_libraries(tune_multi PRIVATE engine_kernels)
 add_executable(bench_kernels tools/bench_kernels/bench_kernels.cu)
 target_link_libraries(bench_kernels PRIVATE gemma4_26b)
 add_executable(bench_kv tools/bench_kv/bench_kv.cu)

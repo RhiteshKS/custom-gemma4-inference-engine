@@ -11,6 +11,7 @@
 #include "engine/moe/expert_cache.h"
 #include "engine/moe/host_store.h"
 #include "engine/models/gemma4_26b/config.h"
+#include "engine/models/gemma4_26b/drafter.h"
 #include "engine/models/gemma4_26b/weights.h"
 
 namespace g4 {
@@ -49,7 +50,19 @@ struct ModelOptions {
   // 2 = int8 x2 (~15-bit activations, engine/kernels/cuda/gemm_lowp). -1: env G4_PREFILL_GEMM (fp16 / int8 / int8x2),
   // default int8x2
   int prefill_gemm = -1;
+  // Speculative decoding (greedy only) with Google's MTP drafter for this QAT checkpoint
+  // (gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant, tools/convert_drafter.py): the drafter proposes spec_k tokens per
+  // round, the target verifies them in one multi-row step. Path base of drafter.bin/.index; empty: none.
+  std::string drafter;
+  int spec_k = 1;          // drafts per round (1: output bitwise identical to plain decoding; see Model::verify)
+  int drafter_vocab = 0;   // > 0: the drafter's LM head scores only token ids < drafter_vocab (faster, lower acceptance)
+  // positions >= spec_max_pos decode without speculation (each verify row adds a full attention pass: neutral at 32K,
+  // a loss beyond; the output is the same either way)
+  int spec_max_pos = 32768;
 };
+
+// --drafter argument: "auto" = DIR/drafter_qat if its files exist, "none" / "" = no drafter, else a path base.
+std::string resolve_drafter(const std::string& arg, const std::string& dir);
 
 // Decode profile of the most recent graph-path token (Model::set_decode_profile(true); tools/profile_decode).
 // GPU marks are %globaltimer ns written by marker kernels inside the decode graph; host times are steady_clock ns.
@@ -139,7 +152,69 @@ class Model {
   void set_decode_profile(bool on, int marker_every = 8);
   const DecodeProfile& decode_profile() const { return prof_; }
 
+  // MTP drafter inputs (engine/models/gemma4_26b/drafter.h): target embedding, layer-28/29 KV, ... on the model stream.
+  DraftTarget draft_target() const;
+  // Normed final hidden state (LM-head input) of the most recent step / prefill (device; valid once it has finished).
+  const float* final_hidden() const { return h_; }
+
+  // ---- speculative verification (verify.cpp) ----
+  // Runs n <= kMaxVerify tokens toks[0..n) at positions pos..pos+n-1 through the target in one multi-row graph step and
+  // writes the greedy next token after each row to out[0..n). Each row's computation is bitwise identical to step()'s
+  // for the same expert residency (multi-row kernels with per-row single-row arithmetic). All rows' KV entries are
+  // written; a caller that accepts only a prefix simply continues from there (later positions are overwritten).
+  static constexpr int kMaxVerify = 4;
+  // drafts_on_device: rows 1.. come from the model's drafter, enqueued just before on the same stream (spec_step)
+  void verify(const int* toks, int n, int pos, int* out, bool drafts_on_device = false);
+  const float* verify_hidden(int row) const { return vh_ + static_cast<size_t>(row) * kHidden; }
+  // The caller accepted verify rows [0, n_acc): the adaptive expert cache learns their routing (one token each).
+  void verify_commit(int n_acc);
+
+  // Greedy speculative decoding (needs ModelOptions::drafter). Feeds token t at position pos (the caller's next input)
+  // and returns the number n >= 1 of greedy tokens produced: out[j] is the greedy token at position pos+1+j;
+  // out[0..n-1) have been fed as well (their KV entries are valid), out[n-1] is the next input. Stops after a stop token;
+  // n <= max_out. With spec_k == 1 the tokens and the model state equal n plain steps bit for bit.
+  bool has_drafter() const { return drafter_ != nullptr; }
+  bool spec_ready() const { return drafter_ != nullptr && use_graph_; }  // graph path only
+  bool spec_useful(int pos) const { return spec_ready() && pos < spec_max_pos_; }
+  int spec_k() const { return spec_k_; }
+  int spec_step(int t, int pos, int* out, int max_out);
+  struct SpecStats {
+    uint64_t rounds = 0, drafted = 0, accepted = 0;
+    double draft_ms = 0, verify_ms = 0;
+  } spec_stats;
+  // G4_VERIFY_PROF=1: verify runs eagerly with an event after every stage; GPU ms per stage summed over all rounds
+  static constexpr int kVerifyStageCount = 15;
+  static const char* const kVerifyStages[kVerifyStageCount];
+  const std::vector<double>& verify_profile() const { return vprof_; }
+  int verify_profile_rounds() const { return vprof_rounds_; }
+
  private:
+  // verify.cpp
+  void alloc_verify_buffers();
+  cudaGraphExec_t capture_verify(int n);
+  void enqueue_verify(int n, bool prof);
+  std::vector<cudaEvent_t> vev_;
+  std::vector<int> vev_stage_;
+  int vev_n_ = 0, vprof_rounds_ = 0;
+  std::vector<double> vprof_;
+  void verify_cpu_experts(int l, int n);
+  cudaGraphExec_t vgraph_[kMaxVerify + 1] = {};
+  float *vx_ = nullptr, *vq_, *vk_, *vv_, *vqr_, *vatt_, *vo_, *vrn_, *va_, *vm_, *vex_, *vact_, *vy_, *vmoe_, *vh_;
+  int *d_vio_ = nullptr, *d_vcount_ = nullptr, *d_vnext_ = nullptr;
+  unsigned long long* d_vkeys_ = nullptr;
+  void* vlmh_mem_ = nullptr;
+  int *h_vio_ = nullptr, *dh_vio_ = nullptr;   // [0] pos, [2] seq, [3..7] tokens, [8..12] row positions, [16..20] out
+  float *h_vex_ = nullptr, *dh_vex_ = nullptr;  // [kMaxVerify][kExSize]
+  float *h_vmoe_ = nullptr, *dh_vmoe_ = nullptr;  // [kMaxVerify][kHidden]
+  engine::cpu::MoeBatchScratch vscratch_{};
+  std::vector<int> vroute_;  // [row][layer][8]: expert id | (resident << 16) of the last verify
+  int *h_vmap_ = nullptr, *dh_vmap_ = nullptr, *d_vmap_ = nullptr;  // [2][layer][expert] slot maps of rows 0 / 1+
+  std::unique_ptr<Drafter> drafter_;
+  int spec_k_ = 1, spec_max_pos_ = 32768;
+  // the drafter starts from the normed final hidden state of position spec_pos_ (prefill / step / verify row)
+  const float* spec_h_ = nullptr;
+  int spec_pos_ = -1;
+  int v_n_ = 0;
   int step_eager(int token, int pos, float* logits);
   int step_graph(int token, int pos, float* logits, int ahead);
   bool launch_graph(int token, int pos);  // returns whether the marker graph was launched
@@ -201,6 +276,7 @@ class Model {
     std::vector<engine::moe::AdaptiveExpertPolicy::Upload> ups;
     int chunks_left = 0;  // adaptive_idle: copies not issued yet (ev is recorded after the last one)
     bool deferred = false;  // copies wait for adapt_issue_deferred (launch-ahead)
+    int phase = 0;          // 0: chosen; 1: victims evicted, copies started; (2: live, removed)
   };
   // adaptive_idle: copy chunks waiting for a CPU-idle moment (in batch order)
   struct UploadChunk {
@@ -216,11 +292,11 @@ class Model {
   uint64_t adapt_tokens_ = 0;  // decode tokens seen by the adaptive cache
   std::vector<UploadBatch> inflight_;  // oldest first
   std::vector<cudaEvent_t> free_events_;
-  // token start / prefill start: publish finished uploads, sync the device map (stage_only: for the decode loop graph)
-  void adapt_apply(bool wait, bool stage_only = false);
-  // token end: evict + start the uploads the policy chose (issue = false: copies wait for adapt_issue_deferred, called
-  // once the token's GPU work has finished, so no victim slot is overwritten while that token may still read it)
-  void adapt_end_token(bool issue = true);
+  // token start / prefill start: advance the upload schedule (see model.cpp), sync the device map (stage_only: for the
+  // decode loop graph). gpu_busy: the previous token may still be running (launch-ahead), so new copies are deferred.
+  void adapt_apply(bool wait, bool stage_only = false, bool gpu_busy = false);
+  // token end: the policy chooses this token's uploads (a batch; victims leave and copies start two tokens later)
+  void adapt_end_token();
   void adapt_issue_deferred();
   void adapt_issue(UploadBatch& b);
   // phase-aware arena (ModelOptions::prefill_arena)

@@ -19,6 +19,7 @@ struct RunResult {
 };
 
 static bool g_batched_prefill = true;
+static bool g_spec = false;  // greedy speculative decoding (the model has a drafter; graph path)
 
 static RunResult run_chat(g4::Model& model, const g4::Tokenizer& tok, const std::vector<int>& ids, int max_new,
                           bool print, std::vector<int>* out_ids) {
@@ -55,6 +56,7 @@ static RunResult run_chat(g4::Model& model, const g4::Tokenizer& tok, const std:
   model.dump_topk = nullptr;
   std::string pending;
   int n_gen = 0;
+  int ready[g4::Model::kMaxVerify], n_ready = 0, i_ready = 0;  // speculative round: all but the last already fed
   while (n_gen < max_new && pos < model.max_ctx()) {
     if (out_ids) out_ids->push_back(next);
     n_gen++;
@@ -62,6 +64,18 @@ static RunResult run_chat(g4::Model& model, const g4::Tokenizer& tok, const std:
     if (print) {
       std::fputs(tok.decode_piece(next, pending).c_str(), stdout);
       std::fflush(stdout);
+    }
+    if (i_ready < n_ready) {
+      pos++;
+      next = ready[i_ready++];
+      continue;
+    }
+    if (g_spec && model.spec_useful(pos)) {
+      n_ready = model.spec_step(next, pos, ready, std::min(g4::Model::kMaxVerify, std::max(1, max_new - n_gen)));
+      pos++;
+      next = ready[0];
+      i_ready = 1;
+      continue;
     }
     // launch-ahead when the next iteration will feed the returned token (a stop token is skipped on the device)
     const bool more = n_gen < max_new && pos + 1 < model.max_ctx();
@@ -80,6 +94,7 @@ int main(int argc, char** argv) {
   std::string prompt = "What is the capital of France? Answer in one sentence.";
   std::string dump_path, raw_ids, prompts_file, stats_path;
   int max_new = 64;
+  std::string drafter = "auto";  // auto: MODEL_DIR/drafter_qat if present; none: plain decoding; else a path base
   g4::ModelOptions opt;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -102,6 +117,8 @@ int main(int argc, char** argv) {
     else if (a == "--pinned") opt.pinned_experts = std::atoi(next().c_str());
     else if (a == "--no-fuse") opt.fused = false;
     else if (a == "--prefill-super") opt.prefill_super = std::atoi(next().c_str());
+    else if (a == "--drafter") drafter = next();
+    else if (a == "--spec-k") opt.spec_k = std::atoi(next().c_str());
     else if (a == "--model-dir") dir = next();
     else if (a == "--dump") dump_path = next();
     else if (a == "--raw-ids") raw_ids = next();
@@ -113,7 +130,12 @@ int main(int argc, char** argv) {
   double t0 = engine::now_ms();
   g4::Tokenizer tok(dir + "/tokenizer.bin");
   opt.weights_dir = dir;
+  opt.drafter = g4::resolve_drafter(drafter, dir);
+  if (!dump_path.empty()) opt.drafter.clear();  // golden dumps: plain decoding, no drafter
   g4::Model model(opt);
+  // eager validation (--no-graph) keeps the drafter loaded but unused: same VRAM, so the same expert residency as the
+  // speculative graph run it is compared with (tools/check_graph.sh)
+  g_spec = model.spec_ready();
   std::fprintf(stderr, "loaded in %.1f s\n", (engine::now_ms() - t0) / 1000);
   if (const char* e = std::getenv("G4_EXACT_EXPERTS")) model.exact_experts = std::atoi(e) != 0;
 

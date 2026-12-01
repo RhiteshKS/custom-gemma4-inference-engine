@@ -276,6 +276,73 @@ void moe_forward_batched(SpinPool& pool, const float* X, int T, const ExpertJob*
   g_moe_batch_profile.down += tp4 - tp3;
 }
 
+void moe_forward_rows(SpinPool& pool, const float* X, int x_stride, int T, const RowExpert* const* row_experts,
+                      const int* n_per_row, float* out, MoeBatchScratch& s) {
+  const int H = s.H, F = s.F, nbH = H / 32, nbF = F / 32;
+  // jobs = distinct experts in first-appearance order; pairs grouped by job (as in moe_forward_batched)
+  struct Job {
+    const ExpertWeights* w;
+    int key, n;
+    int tok[8], slot[8];  // token, index in that token's expert list
+  };
+  Job jobs[64];
+  int n_jobs = 0;
+  for (int t = 0; t < T; t++)
+    for (int k = 0; k < n_per_row[t]; k++) {
+      const RowExpert& e = row_experts[t][k];
+      int j = 0;
+      while (j < n_jobs && jobs[j].key != e.key) j++;
+      if (j == n_jobs) jobs[n_jobs++] = {&e.w, e.key, 0, {}, {}};
+      jobs[j].tok[jobs[j].n] = t;
+      jobs[j].slot[jobs[j].n++] = k;
+    }
+  int pb[65] = {0};
+  for (int j = 0; j < n_jobs; j++) pb[j + 1] = pb[j] + jobs[j].n;
+  int pair_of[8][8];  // [token][index in its list] -> pair
+  for (int j = 0; j < n_jobs; j++)
+    for (int i = 0; i < jobs[j].n; i++) pair_of[jobs[j].tok[i]][jobs[j].slot[i]] = pb[j] + i;
+  const int pairs = pb[n_jobs];
+  for (int t = 0; t < T; t++) quantize_q8(X + static_cast<size_t>(t) * x_stride, H, s.xq[t]);
+  const int items1 = n_jobs * 2 * F;
+  pool.run([&](int t, int nt) {
+    const Q8Vec* xs[8];
+    const int it1 = static_cast<int>(int64_t(items1) * (t + 1) / nt);
+    for (int it = static_cast<int>(int64_t(items1) * t / nt); it < it1; it++) {
+      const int j = it / (2 * F), row = it % (2 * F);
+      const Job& J = jobs[j];
+      for (int i = 0; i < J.n; i++) xs[i] = &s.xq[J.tok[i]];
+      dot_q4s_q8_multi(J.w->gu_qs + static_cast<size_t>(row) * nbH * 16, J.w->gu_d + static_cast<size_t>(row) * nbH,
+                       nbH, xs, J.n, s.act + static_cast<size_t>(pb[j]) * 2 * F + row, 2 * F);
+    }
+  });
+  pool.run([&](int t, int nt) {
+    for (int p = pairs * t / nt; p < pairs * (t + 1) / nt; p++) {
+      const float* g = s.act + static_cast<size_t>(p) * 2 * F;
+      float* a = s.a32 + static_cast<size_t>(p) * F;
+      for (int i = 0; i < F; i++) a[i] = gelu_tanh(g[i]) * g[F + i];
+      quantize_q8(a, F, s.aq[p]);
+    }
+  });
+  pool.run([&](int t, int nt) {
+    const int r0 = H * t / nt, r1 = H * (t + 1) / nt;
+    for (int tok = 0; tok < T; tok++) std::memset(out + static_cast<size_t>(tok) * H + r0, 0, sizeof(float) * (r1 - r0));
+    float res[64];
+    const Q8Vec* as[8];
+    for (int r = r0; r < r1; r++) {
+      for (int j = 0; j < n_jobs; j++) {
+        const Job& J = jobs[j];
+        for (int i = 0; i < J.n; i++) as[i] = &s.aq[pb[j] + i];
+        dot_q4s_q8_multi(J.w->dn_qs + static_cast<size_t>(r) * nbF * 16, J.w->dn_d + static_cast<size_t>(r) * nbF, nbF,
+                         as, J.n, res + pb[j], 1);
+      }
+      // each row sums its experts in its own order (the single-row path's job order)
+      for (int tok = 0; tok < T; tok++)
+        for (int k = 0; k < n_per_row[tok]; k++)
+          out[static_cast<size_t>(tok) * H + r] += row_experts[tok][k].weight * res[pair_of[tok][k]];
+    }
+  });
+}
+
 float dot_q4s_f32(const uint8_t* qs, const uint16_t* d, const float* x, int nb) {
   float acc = 0.0f;
   for (int b = 0; b < nb; b++) {

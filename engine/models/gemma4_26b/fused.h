@@ -10,6 +10,14 @@ namespace g4 {
 void post_attn_fused(float* x, const float* o, const float* w_pa, const float* router_scale, const float* w_pre2,
                      float* rn, float* he, cudaStream_t s);
 
+// The same for n rows (x, o, rn: [n][hidden]; he of row j at he + j * he_stride), bitwise identical per row.
+void post_attn_fused_rows(float* x, const float* o, const float* w_pa, const float* router_scale, const float* w_pre2,
+                          float* rn, float* he, int he_stride, int n, cudaStream_t s);
+// Router + top-8 for n rows (rn [n][hidden]; row j's ex block at ex + j * kExSize; counters[n] start at 0), no
+// publish; bitwise identical per row to router_topk_publish.
+void router_topk_rows(const float* Wr, const float* rn, const float* per_expert_scale, float* ex, int* counters, int n,
+                      cudaStream_t s);
+
 // logits = Wr . rn (f32 router, 128 x hidden) into ex[kExLogits..], then (last block to finish) top-8 routing into
 // ex[kExIds..] / ex[kExW..]. If host_ex != nullptr, also copies the whole ex buffer (expert input | logits | ids |
 // weights) to mapped host memory and publishes *flag = (*seq) * 64 + tag (system scope) for the CPU.

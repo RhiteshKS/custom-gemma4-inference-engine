@@ -40,6 +40,7 @@ class ExpertCache {
   static int capacity_for_free_memory(size_t stride, size_t reserve_bytes);
 
   int slot(int l, int e) const { return slot_host_[l * n_experts_ + e]; }
+  const int* slot_map_host() const { return slot_host_.data(); }  // [n_layers][n_experts]
   const int* slot_map_device() const { return slot_dev_; }  // [n_layers][n_experts]
 
   // Re-assignment of cached slots (adaptive caching). Changes apply to the host map at once and to the device map at

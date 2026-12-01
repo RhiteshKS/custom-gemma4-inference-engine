@@ -7,7 +7,7 @@ Correctness gate for every row: `tools/validate.sh` (exact-fp32 experts within ~
 
 ## Summary: every improvement in order
 
-Overall: decode **8.5-12 -> 88-94 tok/s** (~8.5x); TTFT for a 23-token chat prompt **2.9-5.4 s -> ~130-150 ms**; TTFT
+Overall: decode **8.5-12 -> ~96 tok/s** (~9x; speculative, lossless); TTFT for a 23-token chat prompt **2.9-5.4 s -> ~130-150 ms**; TTFT
 for a 2624-token prompt **12.6 s -> 1.34 s**; prompt processing ~2000 tok/s at 4K-8K; 64K-token prompts now run (TTFT
 111 s -> **52.4 s**, decode 34 -> ~38-45 tok/s). Details of each step are in the sections below.
 
@@ -44,6 +44,7 @@ Held-out chat prompts (22-27 tokens), 128 greedy tokens (256 for the adaptive ca
 | 22 | phase-aware VRAM arena (+108 decode expert slots from prefill buffers) + exact progressive q6 LM head (-36% LM-head time, bitwise-identical greedy) | **87.7** (regression mean) | 133 ms (server) | 1460 + 108 flex |
 | 23 | tensor-core global decode attention, fp16 hi+lo operands in the spare mma rows (64K layer 1024 -> 400 us, ~fp32 accuracy; 32K decode +11%) | **88.7** (regression mean; 32K: 60 -> 66.7 tok/s) | 140 ms (server) | 1460 + 108 flex |
 | 24 | launch-ahead: persistent WHILE-loop decode graph, next token released ~7 us after the greedy token is known (GPU gap between tokens ~470 -> ~16 us) | **91.5** (same-session held-out 8 x 256; legacy 89.0), continuation -4.1% | 132 ms (CLI, same session; legacy 168) | 1460 + 108 flex |
+| 25 | speculative decoding with Google's QAT MTP drafter (1 draft / round, 2-row verification step with per-row bitwise-identical kernels; adaptive-cache schedule shifted one token so speculation equals plain decoding bit for bit) | **96.5** (CLI held-out 8 x 256, fresh processes; plain 90.1) | 158-236 ms (CLI, noise; unchanged) | 1385 + 108 flex (drafter 236 MB) |
 
 (**the session of row 19 ran slower: the first 2-3 held-out prompts of every run decoded at 40-65 tok/s for both the
 old and the new super-chunk size; same-session A/B 1024 vs 4096: 65.8 / 59.6 / 60.4 vs 70.2 / 70.3 / 64.2 tok/s.)
@@ -94,7 +95,7 @@ a single 128-token run and noisy: with the adaptive cache it measured 48.5-51.7 
 
 | Experiment | Result | Why dropped |
 |---|---|---|
-| Speculative decoding with Google's MTP drafter | 37-40 vs 67 tok/s | verification costs more than it saves; removed from the code |
+| Speculative decoding with Google's general MTP drafter, prefill-path verification | 37-40 vs 67 tok/s | removed; redone with the QAT drafter and a multi-row decode step (row 25: +7%, lossless) |
 | Zero-copy GPU reads of non-resident experts | +5% combined bandwidth at best | CPU and GPU share single-channel DDR5 |
 | FP8 KV cache (`--kv-fp8`) | +2% decode | error 9e-4 -> 3.2e-2, replies diverge; kept as an opt-in flag |
 | K=V mode 1 (V + rotated K) | equal to mode 2 up to 16K | mode 2 uses less memory and is as fast or faster |
@@ -221,6 +222,8 @@ Server A/B (3 reps, median TTFT): CUDA-core vs tensor-core prefill attention —
 Full regression passed on layer-major prefill + full pinning + tensor-core attention (promoted).
 
 ## Speculative decoding with Google's MTP drafter (gemma-4-26B-A4B-it-assistant) — tried, removed
+
+(Superseded: see "Speculative decoding with the QAT MTP drafter (promoted, lossless)" above.)
 
 Removed from the engine (no gain: 37-40 vs 67 tok/s). Record kept here for reference.
 
@@ -962,6 +965,119 @@ CLI TTFT 409 / 556 / 717 / 1372 ms at 89 / 284 / 1064 / 2624 tokens (cold single
   QKV local 43.6 (tuned) vs 47.0 (pipe) vs 47.1 us (pipe + PDL); QKV global 50.5 / 52.0 / 52.1; O local 26.6 / 26.9 /
   26.9; O global 43.6 / 49.1 / 49.1; dense down 20.5 / 20.5 / 19.8. The tuned launches already keep ~290-300 GB/s
   (13 MB in 43.6 us vs 35 us at the 370 GB/s streaming peak); the gap is not exposed latency that overlap can hide.
+
+## Speculative decoding with the QAT MTP drafter (promoted, lossless) — 2026-12-01
+
+Greedy decoding now runs in speculative rounds: Google's MTP drafter for this checkpoint proposes one token, and the
+26B target verifies [current token, draft] in one two-row step. The output is **bit for bit the plain greedy output**
+(also with the adaptive expert cache on). CLI held-out A/B, 8 prompts x 256 tokens, fresh processes in alternating
+order: **plain 90.4 / 89.8 -> speculative 96.7 / 96.3 tok/s (+7.1%)**.
+
+### The right drafter
+
+The first attempt (section "Speculative decoding with Google's MTP drafter ... tried, removed" below) used the general
+assistant `gemma-4-26B-A4B-it-assistant`. The model card of the QAT release says that a QAT target needs the QAT
+assistant of the same precision: `google/gemma-4-26B-A4B-it-qat-q4_0-unquantized-assistant` (same architecture: 4
+layers, hidden 1024, cross-attends the target's layer-28 / 29 KV; 0.4B parameters).
+
+Its bf16 weights sit exactly on a 4-bit grid per 32-weight block (<= 16 distinct values, mean 12.7, against 31.6 for
+the general drafter), values `d * (q - 8)` with q in 0..15, but in ~37% of blocks the largest-magnitude weight is
+`+7d`, which the Q4_0 rule (`d = max / -8`) maps to a different grid: 5% relative error. `tools/convert_drafter.py` now
+picks `d = max / -8` or `d = max / 7` per block, whichever fits: 0.19% error (only the fp16 rounding of d).
+
+Acceptance against this engine's greedy decode (`tools/spec_accept`, 8 held-out prompts x 256 tokens, ~2000 start
+positions; tokens / round = 1 + E[min(accepted run, k)]):
+
+| drafter | P(draft 1 ok) | P(draft j ok, given j-1 ok), j = 2..6 | tokens / round k = 1 / 2 / 3 / 4 |
+|---|---|---|---|
+| general assistant (q4 of bf16) | 0.696 | 0.66 0.66 0.63 0.62 0.57 | 1.70 / 2.16 / 2.46 / 2.65 |
+| **QAT assistant (grid-exact q4)** | **0.808** | 0.78 0.76 0.76 0.74 0.72 | **1.81 / 2.44 / 2.92 / 3.29** |
+
+One draft step takes 1.1 ms (236 MB: the drafter's own 262K-row LM head is 151 MB). Restricting its LM head to low
+token ids is not an option: 23% of generated tokens have ids >= 200000 (single characters / punctuation live at the top
+of the vocabulary); ids < 32768 drop the first-draft acceptance from 0.70 to 0.51.
+
+### The verification step (engine/models/gemma4_26b/verify.cpp)
+
+`Model::verify(tokens, n, pos)` runs n <= 4 rows through the target in one CUDA graph with the decode graph's structure
+(per layer: attention + router -> publish to the CPU -> dense MLP + resident experts -> wait for the CPU experts ->
+combine), every kernel in a multi-row form whose per-row arithmetic is exactly the single-row kernel's:
+
+- GEMVs (`gemv_q4s_fused_rows`, `gemv_q4s_gate_up_gelu_rows`): each weight row is loaded once and dotted with every
+  input (`q4s_rows_dot_multi`), same per-lane block order, expression and warp reduction; RMSNorm from the same 256
+  per-thread partials.
+- GPU experts (`moe_gpu_rows`): a one-warp plan kernel groups the rows' (expert, slot) pairs; each distinct resident
+  expert is read once for all rows that chose it.
+- CPU experts (`moe_forward_rows`): each distinct non-resident expert is read from RAM once; per row the same q8 dot
+  products, summed in that row's own top-k order.
+- LM head (`lm_head_greedy_prog_rows`): the 4-bit certified pass reads the 421 MB once for all rows; compact / exact /
+  argmax per row (the certified argmax is that of the single-row head).
+- attention, rope / KV write, norms, router, combine: per-row launches or one block per row of the single-row kernels.
+
+`tools/spec_decode --check` (adaptive cache frozen) compares every row's greedy token and final hidden state with plain
+`step()` on the same tokens: **0 of 192 rows differ** (rows of 2, 3 and 4). `tools/bench_kernels/tune_multi` tuned the
+multi-input GEMV launches (every configuration bitwise identical); cost relative to one single-input call:
+
+| shape | 2 inputs | 3 inputs | 4 inputs |
+|---|---|---|---|
+| QKV local 8192 x 2816 + norm | 1.15x | 1.41x | 1.70x |
+| O local 2816 x 4096 | 1.23x | 1.58x | 1.89x |
+| O global 2816 x 8192 (2 inputs per launch fit in shared memory) | 1.25x | 2.33x | 2.56x |
+| dense gate/up 2 x 2112 x 2816 + norm | 1.02x | 1.38x | 1.58x |
+
+The first untuned version was no faster than separate rows (3 rows: QKV 3.45, O 3.48, dense 3.9, LM head 5.9 ms per
+step); tuned and with a lighter LM-head staging (one shared scratch + 7.7 KB per row instead of 19 KB): 2.19 / 1.96 /
+2.65 / 2.2 ms. GPU and CPU expert reads do not amortise: the rows of a round share few experts, so a 2-row step reads
+~1.9x the resident experts and ~1.9x the CPU experts of one token (per layer ~275 us GPU, ~270 us CPU, balanced).
+
+### Lossless with the adaptive expert cache
+
+CPU experts use q8 activations and GPU experts fp32, so the output depends (at near-ties) on which experts are
+resident. Plain decoding evicted the victims chosen after token t at t+1 and made the new experts live at t+2, so the
+residency of token t+1 depended on token t's routing: a step verifying tokens t and t+1 could not know it. New schedule
+(`Model::adapt_apply`): victims leave at t+2, the new expert is copied into the freed slot during t+2 and is live at
+t+3. The residency of token u then depends only on decisions after tokens <= u-2, so a 2-row step gives row 0 the map
+of token u and row 1 the map of token u+1 (two device maps; the GPU waits for the copies that go live at u+1). Cost in
+`tools/sim_expert_cache.py`: CPU experts / layer 1.179 -> 1.188 (+0.8%), within noise end to end.
+
+Checks: speculative vs plain greedy from fresh processes with the adaptive cache on, 8 held-out prompts x 192 tokens:
+all identical; `tools/check_graph.sh` (speculative graph CLI vs eager plain CLI, same VRAM layout): SAME x 3; golden
+unchanged (6.732e-4, zero routing flips; fast experts 8 flips as before). With k >= 2 (3+ rows) rows >= 2 use the map
+of u+1, deterministic but not equal to plain decoding.
+
+### How many drafts
+
+Same process for both modes (drafter loaded in both, so the plain numbers here are ~2% low), 8 x 128 tokens:
+
+| k | speculative | plain | tokens / round | per round |
+|---|---|---|---|---|
+| 1 | **101.4** | 87.8 | 1.81 | draft 1.9 + verify 15.9 ms |
+| 2 | 94.4 | 87.4 | 2.41 | draft 3.1 + verify 22.3 ms |
+| 3 | 86.9 | 88.2 | 2.87 | draft 4.3 + verify 28.6 ms |
+
+Each extra row costs ~6.5 ms (its CPU and GPU expert reads) for ~0.6 more tokens: k = 1 is best and is the only
+setting that is bitwise equal to plain decoding.
+
+### Integration and long context
+
+`ModelOptions::drafter` (CLI / server `--drafter auto|none|PATH`, default auto = `MODEL_DIR/drafter_qat` if present),
+`--spec-k`, `Model::spec_step` (one round; the draft graph writes its token straight into the verify step's mapped
+inputs, so both graphs are enqueued back to back), used by `Session::generate` and the CLI for greedy requests
+(sampling and `--dump` / `--no-graph` decode plainly; `--no-graph` keeps the drafter loaded so the eager run has the
+same expert residency). The drafter + verify buffers take 236 + ~10 MB of VRAM: 75 fewer resident experts
+(1460 -> 1385).
+
+Long context (fresh server per run, 128 tokens, alternating): 16K plain 68.3 / 66.3 vs speculative 71.8 / 62.3 tok/s
+(noise); 32K 65.8 / 65.7 vs 65.5 / 65.3 (neutral: each row adds a full attention pass); TTFT +1% (fewer resident
+experts). Positions >= `spec_max_pos` (32768) decode plainly with launch-ahead (same output).
+
+Regression (quick, release build, speculation on by default): unit tests pass, golden unchanged, graph == eager (SAME x 3),
+server == CLI with prefix reuse, held-out decode mean 94.7 tok/s at 128 tokens (89.0 plain in row 24's regression),
+`tools/cancel_test.py` PASS (client disconnects mid-round, next replies equal the CLI). Reference build
+~/build/ref-spec.
+
+Not done: a persistent loop graph for the rounds (~2 graph launches + one sync per round, est. 1-2%); a frequency-
+ranked drafter vocabulary (needs a large token-frequency table).
 
 ## Launch-ahead (persistent decode loop graph) + LM head limits — 2026-12-01
 

@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
   std::string host = "127.0.0.1";
   int port = 8085;
   g4::ModelOptions opt;
+  std::string drafter = "auto";  // auto: MODEL_DIR/drafter_qat if present; none: plain decoding; else a path base
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() { return std::string(i + 1 < argc ? argv[++i] : ""); };
@@ -68,12 +69,15 @@ int main(int argc, char** argv) {
     else if (a == "--no-fuse") opt.fused = false;
     else if (a == "--prefill-super") opt.prefill_super = std::atoi(next().c_str());
     else if (a == "--no-graph") opt.use_graph = false;
+    else if (a == "--drafter") drafter = next();
+    else if (a == "--spec-k") opt.spec_k = std::atoi(next().c_str());
     else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 1; }
   }
 
   double t0 = engine::now_ms();
   g4::Tokenizer tok(dir + "/tokenizer.bin");
   opt.weights_dir = dir;
+  opt.drafter = g4::resolve_drafter(drafter, dir);
   g4::Model model(opt);
   g4::Session session(model, tok);
   {  // warm-up: capture the decode graph and touch every kernel once so the first request is not slow
