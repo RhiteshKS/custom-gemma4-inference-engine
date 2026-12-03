@@ -1321,6 +1321,7 @@ static int global_splits() {
 }
 
 static int g_max_ctx = 0;
+static int g_smem_optin = 0;  // per-block dynamic shared memory limit (opt-in), read in init_kernels
 
 size_t attention_workspace_floats(int max_ctx) {
   (void)max_ctx;
@@ -2140,6 +2141,9 @@ void attention_decode(const float* q, const uint8_t* k_cache, const uint8_t* v_c
       kern<<<grid, kAttnThreads, 0, s>>>(q, k_cache, v_cache, k_norm, inv_freq, pos, splits, part_o, part_ml);
     }
   } else {
+    ENGINE_CHECK(attn_smem(D, G, max_chunk) <= static_cast<size_t>(g_smem_optin),
+                 "context %d is too long for the two-pass global attention fallback (KV mode 0 with fp8 KV or "
+                 "G4_GLOBAL_SINGLE=0); use --global-kv 1 or 2", g_max_ctx);
     auto kern = f8 ? attn_split_kernel<kGlobalHeadDim, kHeads / kGlobalKvHeads, true>
                    : attn_split_kernel<kGlobalHeadDim, kHeads / kGlobalKvHeads, false>;
     kern<<<grid, kAttnThreads, attn_smem(D, G, max_chunk), s>>>(q, k_cache, v_cache, pos, n_kv, window, ring, splits,
@@ -2152,13 +2156,20 @@ void attention_decode(const float* q, const uint8_t* k_cache, const uint8_t* v_c
 
 void init_kernels(int max_ctx) {
   g_max_ctx = max_ctx;
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&g_smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
   int gmax = (max_ctx + kGlobalSplits - 1) / kGlobalSplits;
   int lmax = (kWindow + kLocalSplits - 1) / kLocalSplits;
+  // the two-pass global split kernel (KV mode 0 fallback only) stages a whole 1/32 slice of scores in shared memory:
+  // above ~84K positions that exceeds the per-block limit, so it is capped here and the fallback refuses to run there
+  // (the single-pass / tensor-core kernels of modes 1 and 2 have no context limit)
+  const int gsmem = static_cast<int>(
+      std::min<size_t>(attn_smem(kGlobalHeadDim, kHeads / kGlobalKvHeads, gmax), static_cast<size_t>(g_smem_optin)));
   auto setup = [&](auto f8_tag) {
     constexpr bool F8 = decltype(f8_tag)::value;
     CUDA_CHECK(cudaFuncSetAttribute(attn_split_kernel<kGlobalHeadDim, kHeads / kGlobalKvHeads, F8>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(attn_smem(kGlobalHeadDim, kHeads / kGlobalKvHeads, gmax))));
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, gsmem));
     CUDA_CHECK(cudaFuncSetAttribute(attn_split_kernel<kLocalHeadDim, kHeads / kLocalKvHeads, F8>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     static_cast<int>(attn_smem(kLocalHeadDim, kHeads / kLocalKvHeads, lmax))));

@@ -24,6 +24,23 @@ namespace g4 {
 namespace ec = engine::cuda;
 
 // VRAM audit (G4_VRAM_AUDIT=1): every dalloc is attributed to the current lifetime group
+// Linux MemAvailable (free + reclaimable page cache) in bytes; 0 if unknown
+static size_t host_mem_available() {
+  FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char key[64];
+  unsigned long long kb = 0;
+  size_t bytes = 0;
+  while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2) {
+    if (std::strcmp(key, "MemAvailable:") == 0) {
+      bytes = static_cast<size_t>(kb) * 1024;
+      break;
+    }
+  }
+  std::fclose(f);
+  return bytes;
+}
+
 static const char* g_vram_tag = "decode: activations";
 static std::vector<std::pair<std::string, size_t>> g_vram;
 static void vram_account(const char* tag, size_t bytes) {
@@ -363,7 +380,18 @@ void Model::init_expert_memory(const ModelOptions& opt) {
     }
     std::stable_sort(nonres.begin(), nonres.end(), [&](int a, int b) { return counts[a] > counts[b]; });
     std::vector<uint8_t> pin(kLayers * kExperts, 0);
-    const int n_pin = opt.pin_host_experts ? std::min<int>(opt.pinned_experts, static_cast<int>(nonres.size())) : 0;
+    int n_pin = opt.pin_host_experts ? std::min<int>(opt.pinned_experts, static_cast<int>(nonres.size())) : 0;
+    if (opt.pin_host_experts && opt.pinned_experts == ModelOptions{}.pinned_experts) {  // automatic: host budget
+      const size_t avail = host_mem_available();
+      if (avail > 0) {
+        const size_t budget = avail > opt.host_reserve ? avail - opt.host_reserve : 0;
+        const int fit = static_cast<int>(budget / kExpertStride);
+        std::fprintf(stderr, "host RAM available %.2f GB, reserve %.2f GB: pinning up to %d experts (%.2f GB)%s\n",
+                     avail / 1e9, opt.host_reserve / 1e9, fit, fit * double(kExpertStride) / 1e9,
+                     fit < n_pin ? ", the rest via mmap" : "");
+        n_pin = std::min(n_pin, fit);
+      }
+    }
     for (int i = 0; i < n_pin; i++) pin[nonres[i]] = 1;
     double t0 = engine::now_ms();
     host_ = std::make_unique<engine::moe::HostExpertStore>(
@@ -775,6 +803,12 @@ int Model::step_eager(int token, int pos, float* logits_out) {
   ec::embed_q6s(w_.embed, kHidden, d_io_, std::sqrt(float(kHidden)), x_, s);
   for (int l = 0; l < kLayers; l++) {
     enqueue_attention_and_router(l);
+    if (dump_router) {  // x_ holds the post-attention residual r (router input) until enqueue_combine
+      size_t off = dump_router->size();
+      dump_router->resize(off + kHidden);
+      CUDA_CHECK(cudaMemcpyAsync(dump_router->data() + off, x_, sizeof(float) * kHidden, cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+    }
     CUDA_CHECK(cudaMemcpyAsync(h_ex_, ex_, sizeof(float) * kExSize, cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaEventRecord(ev_router_, s));
     enqueue_dense_and_gpu_experts(l);
@@ -1676,7 +1710,7 @@ void Model::prefill_chunk(const int* tokens, int T, int pos, std::vector<float>*
 
 int Model::step(int token, int pos, float* logits_out, int ahead) {
   ENGINE_CHECK(pos < max_ctx_, "context full (%d)", max_ctx_);
-  const bool eager = !use_graph_ || dump || dump_topk || dump_final || exact_experts;
+  const bool eager = !use_graph_ || dump || dump_topk || dump_final || dump_router || exact_experts;
   // a launched-ahead token the caller does not feed after all: run it to completion first
   if (ahead_pending_ && (eager || logits_out || token != ahead_token_ || pos != ahead_pos_)) finish_ahead();
   if (logits_out) set_need_logits(true);  // the caller wants every logit: full LM head from now on

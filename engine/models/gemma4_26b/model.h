@@ -28,7 +28,13 @@ struct ModelOptions {
   bool use_graph = true;             // one CUDA graph per token with flag-based CPU handoffs
   int staging_slots = 24;            // GPU slots for experts streamed over PCIe during prefill (0 disables)
   bool pin_host_experts = true;      // copy the most used non-resident experts into pinned host memory
-  int pinned_experts = 1 << 20;      // how many (default: all non-resident; pinning runs at ~0.5 GB/s under WSL)
+  // how many (default: all non-resident that fit the host budget below; pinning runs at ~0.5 GB/s under WSL)
+  int pinned_experts = 1 << 20;
+  // host RAM kept unpinned when the pinned count is automatic: pin at most MemAvailable - host_reserve, the rest is
+  // read through the mmap. Pinned memory cannot be reclaimed. Measured in the 14 GB WSL VM (MemAvailable ~13.2 GB at
+  // this point): at 256K context (607 GPU experts) pinning 11.24 GB or 10.49 GB made the next CUDA stream creation
+  // fail with out-of-memory; 9.70 GB worked (128K: 10.35 GB worked). 3.5 GB keeps 256K at ~9.7 GB; 8K-64K pin all.
+  size_t host_reserve = size_t(3584) << 20;
   bool fused = true;                 // fused decode kernels (false: the unfused reference chain)
   // layer-major prefill super-chunk (tokens, <= 8192); 0 = chunk-major prefill. Larger = each non-resident expert
   // streamed / read once per more tokens (TTFT 8K: 1024 4.98 s, 2048 4.30 s, 4096 4.00 s, 8192 3.82 s) but more VRAM
@@ -136,6 +142,7 @@ class Model {
   std::vector<float>* dump = nullptr;      // hidden state after every layer
   std::vector<int>* dump_topk = nullptr;   // chosen experts per layer
   std::vector<float>* dump_final = nullptr;  // decode: final normed hidden state (LM-head input) per token
+  std::vector<float>* dump_router = nullptr;  // eager decode: router input (post-attention residual) per layer
   bool exact_experts = false;              // exact fp32 CPU experts
   std::vector<uint64_t>* expert_counts = nullptr;  // [layer][expert] selection counts
   StepTimes times;

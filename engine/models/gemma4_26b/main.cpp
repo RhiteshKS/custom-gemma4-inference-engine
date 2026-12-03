@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-prefill") g_batched_prefill = false;
     else if (a == "--staging") opt.staging_slots = std::atoi(next().c_str());
     else if (a == "--pinned") opt.pinned_experts = std::atoi(next().c_str());
+    else if (a == "--host-reserve") opt.host_reserve = size_t(std::atoi(next().c_str())) << 20;  // MB
     else if (a == "--no-fuse") opt.fused = false;
     else if (a == "--prefill-super") opt.prefill_super = std::atoi(next().c_str());
     else if (a == "--drafter") drafter = next();

@@ -66,6 +66,7 @@ int main(int argc, char** argv) {
     else if (a == "--vram-reserve") opt.vram_reserve = size_t(std::atoi(next().c_str())) << 20;  // MB
     else if (a == "--staging") opt.staging_slots = std::atoi(next().c_str());
     else if (a == "--pinned") opt.pinned_experts = std::atoi(next().c_str());
+    else if (a == "--host-reserve") opt.host_reserve = size_t(std::atoi(next().c_str())) << 20;  // MB
     else if (a == "--no-fuse") opt.fused = false;
     else if (a == "--prefill-super") opt.prefill_super = std::atoi(next().c_str());
     else if (a == "--no-graph") opt.use_graph = false;

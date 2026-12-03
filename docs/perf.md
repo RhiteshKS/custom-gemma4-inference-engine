@@ -966,6 +966,134 @@ CLI TTFT 409 / 556 / 717 / 1372 ms at 89 / 284 / 1064 / 2624 tokens (cold single
   26.9; O global 43.6 / 49.1 / 49.1; dense down 20.5 / 20.5 / 19.8. The tuned launches already keep ~290-300 GB/s
   (13 MB in 43.6 us vs 35 us at the 370 GB/s streaming peak); the gap is not exposed latency that overlap can hide.
 
+## Context sweep 128 -> 256K, contexts above 84K, and two ideas from the MoE-offloading literature — 2026-12-03
+
+### Context sweep (fresh g4-server per length, `tools/bench_long.sh`, default options incl. drafter, 256 greedy tokens)
+
+| prompt tokens (target) | TTFT | prefill tok/s | decode tok/s | GPU experts | global KV |
+|---|---|---|---|---|---|
+| 105 (128) | 348 ms (rerun 298) | 302 | 85.6 (rerun 79.7) | 1408 | 4 MB |
+| 253 (256) | 411 ms | 615 | 78.1 | 1407 | 6 MB |
+| 1989 (2K) | 1.16 s (rerun 1.05) | 1708 | 52.6 (rerun 50.3) | 1400 | 23 MB |
+| 8161 (8K) | 4.08 s | 1998 | 71.1 | 1381 | 83 MB |
+| 16351 (16K) | 8.92 s | 1834 | 61.5 | 1356 | 163 MB |
+| 65491 (64K) | 53.1 s | 1233 | 53.2 | 1206 | 643 MB |
+| 131017 (128K) | 152.5 s | 859 | 39.3 | 1005 | 1283 MB |
+| 261817 (256K) | 1480.7 s | 177 | 10.3 | 607 | 2560 MB |
+
+Decode here is one synthetic summarisation prompt per length, not the held-out chat set: its replies route to more
+non-resident experts (CLI, same session: chat prompts 1.12-1.93 CPU experts / layer, the 1- / 3- / 24-section synthetic
+prompts 1.59 / 1.68 / 2.80, decode 78-82 / 58 tok/s). 256K ran with 9.7 GB of experts pinned and the rest through the
+mmap in a 14 GB VM (peak RSS 12.7 GB): TTFT and decode are bound by host memory there, not by the kernels (128K -> 256K
+is 9.7x TTFT for 2x tokens).
+
+Two fixes were needed above 84K:
+- `init_kernels`: the two-pass global split-attention fallback (KV mode 0 only) sized its shared memory by the context
+  and asked for 148 KB at 128K (limit 99 KB), so the server died at startup in every mode. The attribute is now capped
+  at the device limit and that fallback refuses contexts it cannot hold (modes 1 / 2 have no limit).
+- Pinned host experts are capped automatically (`ModelOptions::host_reserve`, `--host-reserve MB`, default 3.5 GB):
+  pin at most MemAvailable - reserve, the rest is read through the mmap. At 256K (607 GPU experts) pinning all 11.24 GB,
+  or 10.49 GB, made the next CUDA stream creation fail with out-of-memory; 9.70 GB worked (128K: 10.35 GB worked).
+  Startup now: 256K 9.29 GB pinned + 712 via mmap, 128K 9.63 GB + 214, 64K 9.67 GB + 1, 8K all 2711 pinned (unchanged).
+  An explicit `--pinned N` still overrides.
+
+### Session check: held-out decode 81-86 tok/s today vs 96.5 on 12-01
+
+Not a regression: the 19f7470 build and the current build, alternating, 81.0 / 83.6 vs 83.4 / 84.9 tok/s. Windows
+memory pressure: 23.7 GB RAM, 35.8 GB committed; during a held-out run available memory fell to ~500 MB and Windows
+trimmed the WSL VM's working set from 13.4 to 9.9 GB mid-run (page-ins up to 2,600/s). Same root cause as the earlier
+host-memory oversubscription finding: compare decode only within one session.
+
+### Ideas from Fiddler / KTransformers / HybriMoE / SMoE / ASP-DAC'26 CPU-GPU collaborative / NVIDIA pipelined sharding
+
+Already in the engine (or not applicable): popularity-placed resident experts with CPU compute of the rest (Fiddler),
+per-expert CPU-vs-PCIe choice in prefill (Fiddler, HybriMoE), the whole decode token in one CUDA graph with in-graph
+CPU handoff (KTransformers; ours is a 1.6 us flag spin + persistent loop graph), asynchronous post-fetch of missed experts
+(collaborative paper; ours is decayed LFU, LRU simulated 12% worse), prompt-size-dependent weight streaming (NVIDIA).
+AMX / AVX-512 / NUMA (KTransformers) do not apply (i7-14650HX: AVX2 + VNNI, one socket). Lossy ideas not pursued:
+KTransformers' Expert Deferral (outputs of some experts consumed one layer late; +33-45% decode in the paper, changes the
+output) and SMoE's expert substitution (swaps a non-resident expert for a resident one with a close router score).
+
+Two lossless ideas simulated with `tools/sim_prefetch.py` on 12 recorded conversations x 384 decode tokens
+(`tools/trace_routing --layers 1` now also writes every layer's router input and output; recomputed routing matches the
+engine on 100% of 138,240 token-layers). Latency model as `tools/sim_expert_cache.py` (1568 slots, 364 dynamic,
+pre-router GPU segment 120 us / layer); the per-layer copy timing and its RAM contention are new and not yet validated
+against the engine.
+
+Next-layer expert prediction (HybriMoE / SMoE): recall of the true 8 in the predicted top 8 / 12 / 16:
+
+| predictor | top-8 | top-12 | top-16 |
+|---|---|---|---|
+| x1: router of layer l on the output of layer l-1 | 79.7% | 90.1% | 93.6% |
+| r1: router of layer l on the router input of layer l-1 | 69.8% | 81.9% | 87.5% |
+| r2: two layers ahead | 60.0% | 71.7% | 78.4% |
+
+Prefetch into a staging slot (3.35 MB, 210 us over PCIe), engine-default plain decode at 10,382 us / token:
+
+| predictor @ copy start | K = 1 copy / layer | K = 2 | K = 3 |
+|---|---|---|---|
+| oracle @ layer start | -997 us | +161 | +1789 |
+| **x1 @ layer start** | **-935 us (-9%)** (28.7 copies / token, 18.0 useful) | +2021 | +7055 |
+| oracle @ previous router | -940 | -684 | +912 |
+| r1 @ previous router | -717 | +1613 | +6570 |
+| oracle @ two layers ahead | -897 | -1031 | +363 |
+| r2 @ two layers ahead | -548 | +1337 | +6082 |
+
+One copy per layer fits the idle-RAM window of the next layer's attention; more copies queue on PCIe and make the GPU
+wait. Positive in simulation; would need a per-layer prediction (router GEMV of the next layer), a host-issued copy into a
+staging ring and a GPU-side wait, and a design for the 2-row speculative verify step. Not built.
+
+Score-based cache priority (HybriMoE "MRS"): negative.
+
+| adaptive-cache priority | us / token | CPU experts / layer |
+|---|---|---|
+| LFU count (engine), decay 0.95 / 0.90 / 0.98 | 10382 / 10406 / 10371 | 1.410 / 1.421 / 1.401 |
+| chosen experts weighted by router weight | 10532 | 1.489 |
+| MRS: router probabilities of the top 16, decay 0.95 / 0.90 / 0.98 | 10532 / 10599 / 10495 | 1.471 / 1.502 / 1.452 |
+| MRS + near-miss experts as upload candidates; MRS top 24 | 10532; 10520 | 1.472; 1.468 |
+
+Counting chosen experts stays best; probability mass on unchosen candidates dilutes the signal.
+
+## Comparison with stock llama.cpp and PolyStrata — 2026-12-01
+
+Same machine, same model file (`gemma-4-26B_q4_0-it.gguf`), same 8 held-out prompts with identical prompt tokens
+(rendered with this engine's chat template, thinking off; llama-server gets the token ids on `/completion`), 256
+greedy tokens, context 8192, fresh context per prompt, one warm-up request; server-reported TTFT and decode rate
+(`tools/compare/bench_vs_llamacpp.py`). llama.cpp 4ddf2b9 (2026-11-16, CUDA, sm_120), stock settings: only `-c 8192`
+(its automatic GPU/CPU fit, 12 threads, mmap); speculative: `--spec-type draft-mtp -md` the same QAT assistant converted
+with llama.cpp's converter and quantized to Q4_0 (default `--spec-draft-n-max 3`). Two rounds, alternating:
+
+| engine | decode tok/s (r1 / r2) | TTFT ms (r1 / r2) | draft acceptance |
+|---|---|---|---|
+| llama.cpp, plain | 25.3 / 24.9 | 457 / 632 | |
+| llama.cpp + MTP drafter | 33.1 / 32.7 | 525 / 632 | 0.62 (3 drafts) |
+| this engine, plain (`--drafter none`) | 90.1 / 91.2 | 143 / 134 | |
+| this engine + MTP drafter | **97.9 / 97.1** | 139 / 158 | 0.81 (1 draft) |
+
+This engine decodes 3.6x faster than stock llama.cpp without speculation and 2.9x faster with it; TTFT is ~3.5x lower.
+PolyStrata ([github.com/VecSzn/PolyStrata](https://github.com/VecSzn/PolyStrata), 6864a41, engine 0.1.66, ready-made
+`strata-poly` CUDA 13 build with sm_120), installed in the same WSL VM (14 GB cap) with its installer and the recommended
+answers (`./setup.sh --yes --family gemma4 --model QAT-UD-Q4_K_XL --context 8192`; `STRATA_UV=1` so the Python
+environment needs no sudo): Unsloth's 4-bit quantization of the same QAT weights (14.2 GB), its stock draft model
+(`mtp-gemma-4-26B-A4B-it-Q8_0.gguf`), 1133 experts in VRAM, 17 CPU threads. Plain = the same run config without
+`--draft-model` (what setup's `--no-draft` writes; its prompt-lookup drafts from repeated text stay on). Requests through
+its OpenAI endpoint with thinking off (`chat_template_kwargs`): the same prompt token counts as above. Same session as
+two more runs of this engine, alternating:
+
+| engine | decode tok/s (r1 / r2) | TTFT ms (r1 / r2) | draft acceptance |
+|---|---|---|---|
+| PolyStrata, no draft model | 54.9 / 53.6 | 555 / 593 | 0.39-0.46 (prompt lookup only) |
+| PolyStrata, stock (MTP draft model) | 33.0 / 32.2 | 1381 / 1292 | 0.74 |
+| this engine, plain | 89.7 / 89.9 | 134 / 164 | |
+| this engine + MTP drafter | **97.2 / 95.3** | 163 / 189 | 0.81 |
+
+PolyStrata's draft model makes it slower on this laptop (its setup warns that the QAT file wants ~19 GB of RAM beside an
+8 GB card); this engine is 1.6-1.7x faster than PolyStrata without its draft model and 2.9-3.0x faster than its stock
+configuration; TTFT 3.5-8x lower.
+
+Hand-tuned llama.cpp (not stock: all layers on the GPU, experts of the first 16-18 layers on the CPU, 6 threads, no
+mmap) reached 36.4 tok/s plain and 40.6 tok/s with the drafter (1 draft, `--n-cpu-moe 18`).
+
 ## Speculative decoding with the QAT MTP drafter (promoted, lossless) — 2026-12-01
 
 Greedy decoding now runs in speculative rounds: Google's MTP drafter for this checkpoint proposes one token, and the
